@@ -18,8 +18,9 @@ bad()  { echo "FAIL  $*"; FAIL=$((FAIL+1)); }
 check(){ local name="$1"; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
 
 cleanup() {
-  docker rm -f hubstest_vpnsim hubstest_nas1 hubstest_nas2 hubstest_rogue >/dev/null 2>&1
+  docker rm -f hubstest_vpnsim hubstest_nas1 hubstest_nas2 hubstest_nas3 hubstest_rogue >/dev/null 2>&1
   [ -f "$HUBS_VAR/compose.yml" ] && docker compose -f "$HUBS_VAR/compose.yml" --project-directory "$HUBS_VAR" down >/dev/null 2>&1
+  docker rm -f hubstest_radius_site_3 >/dev/null 2>&1
   docker network rm hubstest-tun hubstest-radius hubstest-admin >/dev/null 2>&1
   true
 }
@@ -28,7 +29,7 @@ if [ "${1:-}" = cleanup ]; then cleanup; echo cleaned; exit 0; fi
 mkdir -p "$(dirname "$HUBS_VAR")"
 cat > "$CFG" <<'EOF'
 {"settings":{"project":"hubstest","vpn_container":"hubstest_vpnsim","vpn_cidr":"10.98.0.0/24","net_name":"hubstest-radius",
-  "net_subnet":"172.31.251.0/24","vpn_gw_ip":"172.31.251.2","vpn_iface":"eth0","admin_network":"hubstest-admin"},
+  "net_subnet":"172.31.251.0/24","vpn_gw_ip":"172.31.251.2","vpn_iface":"eth0","admin_network":"hubstest-admin","peer_check":"0"},
  "sites":[{"id":"am-electrical","name":"AM Electrical (test)","nas_ip":"10.98.0.13","radius_alias":"10.98.0.101","admin_peers":["10.98.0.4"]},
           {"id":"site-2","name":"Site 2 (test)","nas_ip":"10.98.0.14","radius_alias":"10.98.0.102"}]}
 EOF
@@ -52,12 +53,12 @@ docker rm -f hubstest_vpnsim >/dev/null 2>&1
 docker run -d --name hubstest_vpnsim --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --sysctl net.ipv4.ip_forward=1 \
   --network hubstest-tun --ip 10.98.0.1 alpine:3.20 sh -c 'apk add -q --no-cache iptables >/dev/null && touch /ready && sleep infinity' >/dev/null
 for i in $(seq 30); do docker exec hubstest_vpnsim test -f /ready 2>/dev/null && break; sleep 1; done
-for n in nas1:10.98.0.13 nas2:10.98.0.14 rogue:10.98.0.50; do
+for n in nas1:10.98.0.13 nas2:10.98.0.14 nas3:10.98.0.15 rogue:10.98.0.50; do
   name=${n%%:*}; ip=${n#*:}
   docker rm -f hubstest_$name >/dev/null 2>&1
   docker run -d --name hubstest_$name --cap-drop ALL --cap-add NET_ADMIN --network hubstest-tun --ip "$ip" \
     -v "$HUBS_VAR/sites:/secrets:ro" --entrypoint sh $IMG -c 'sleep infinity' >/dev/null
-  for r in 10.98.0.101 10.98.0.102 172.31.251.0/24; do docker exec hubstest_$name ip route add $r via 10.98.0.1; done
+  for r in 10.98.0.101 10.98.0.102 10.98.0.103 172.31.251.0/24; do docker exec hubstest_$name ip route add $r via 10.98.0.1; done
 done
 
 echo "== start RADIUS containers and the VPN link"
@@ -162,8 +163,12 @@ TD="$(dirname "$HUBS_VAR")"
 PAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
 SAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
 python3 - "$HUBS_VAR" <<'PY'
-import sqlite3,sys; c=sqlite3.connect(sys.argv[1]+"/control/hubs.db"); c.execute("DELETE FROM admins WHERE username IN ('hubsplat','s2admin')"); c.commit()
+import sqlite3,sys; c=sqlite3.connect(sys.argv[1]+"/control/hubs.db")
+c.execute("DELETE FROM admins WHERE username IN ('hubsplat','s2admin','s3admin','bminja')"); c.execute("DELETE FROM site_requests")
+c.execute("DELETE FROM sites WHERE id='site-3'"); c.commit()
 PY
+rm -rf "$HUBS_VAR/sites/site-3"; docker rm -f hubstest_radius_site_3 >/dev/null 2>&1
+for u in bulk1 bulk2 bulk3; do "$HUBS/hubs" user delete site-2 $u >/dev/null 2>&1; done
 echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin >/dev/null
 echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
@@ -177,7 +182,20 @@ for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.reque
 docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
   /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC"
 WR=$?; [ $WR = 0 ] && ok "web suite" || bad "web suite"
-WPW=$(cat "$TD/webpw"); rm -f "$TD/webpw"
+WPW=$(cat "$TD/webpw")
+echo "== reconcile activates the site requested in the web UI"
+"$HUBS/hubs" reconcile || bad "reconcile"
+check "site-3 container running" bash -c "docker ps --format '{{.Names}}' | grep -qx hubstest_radius_site_3"
+check "site-3 request marked done" bash -c "'$HUBS/hubs' site list | grep -q '^site-3 .*container'"
+for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)" 2>/dev/null && break; sleep 1; done
+docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
+  /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC" 2
+[ $? = 0 ] && ok "web suite phase 2" || bad "web suite phase 2"
+W3=$(cat "$TD/webpw"); rm -f "$TD/webpw" "$TD/webpw.s3"
+sleep 2
+check "user bulk-imported on web into new site logs in via RADIUS" test "$(rad nas3 10.98.0.103:1812 site-3 auth "$(pap wifi1 "$W3")")" = ACCEPT
+check "new site isolated: site-1 router cannot use site-3" test "$(rad nas1 10.98.0.103:1812 site-3 auth "$(pap wifi1 "$W3")")" = TIMEOUT
+check "reconcile is idempotent" bash -c "'$HUBS/hubs' reconcile --quiet"
 check "user created in web UI can log in via RADIUS" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap webuser "$WPW")")" = ACCEPT
 check "admin container has no docker.sock / secrets" bash -c "! docker exec hubstest_admin sh -c 'ls /var/run/docker.sock /var/hubs/sites/*/secret' >/dev/null 2>&1"
 check "admin UI not published on host" test -z "$(docker port hubstest_admin)"

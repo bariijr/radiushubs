@@ -52,6 +52,7 @@ DEFAULT_SETTINGS = {
     "admin_network": "web-proxy",
     "interim_interval": "300",
     "uid": str(os.getuid()),
+    "peer_check": "1",              # 0 only for tests / VPN on another host
 }
 
 
@@ -158,6 +159,12 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, actor TEXT NOT NULL,
   site TEXT, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS site_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, site_id TEXT NOT NULL, name TEXT NOT NULL,
+  nas_ip TEXT NOT NULL, radius_alias TEXT NOT NULL, hotspot_profile TEXT NOT NULL DEFAULT 'hsprof1',
+  wg_iface TEXT NOT NULL DEFAULT 'wireguard1', admin_peers TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','done','failed','cancelled')),
+  error TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 """
 
 
@@ -167,6 +174,9 @@ def _connect(path: Path) -> sqlite3.Connection:
     con.execute("PRAGMA busy_timeout=10000")
     con.execute("PRAGMA foreign_keys=ON")
     return con
+
+
+_MIGRATED = False
 
 
 def control_path() -> Path:
@@ -181,9 +191,13 @@ def control(create: bool = False) -> sqlite3.Connection:
         private_dir(p.parent)
         os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o600))
     con = _connect(p)
-    if create:
-        con.execute("PRAGMA journal_mode=WAL")
+    global _MIGRATED
+    if create or not _MIGRATED:
+        if create:
+            con.execute("PRAGMA journal_mode=WAL")
         con.executescript(CONTROL_SCHEMA)
+        _MIGRATED = True
+    if create:
         for k, v in DEFAULT_SETTINGS.items():
             con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
     return con
@@ -697,3 +711,146 @@ def prune(site_id: str, postauth_days: int, acct_days: int) -> tuple[int, int]:
                         (now() - acct_days * 86400,)).rowcount
     con.close()
     return a, b
+
+
+# --------------------------------------------------------------------------- site requests (web -> server)
+
+def _used_addresses(con) -> set[str]:
+    used = set()
+    for r in con.execute("SELECT nas_ip, radius_alias FROM sites UNION ALL "
+                         "SELECT nas_ip, radius_alias FROM site_requests WHERE status='pending'"):
+        used.update((r[0], r[1]))
+    return used
+
+
+def next_free_alias(con) -> str:
+    cfg = settings(con)
+    vpn = ipaddress.ip_network(cfg["vpn_cidr"])
+    used = _used_addresses(con)
+    for h in vpn.hosts():
+        if int(h) - int(vpn.network_address) >= 101 and str(h) not in used:
+            return str(h)
+    return ""
+
+
+def request_site(con, *, site_id, name, nas_ip, alias, hotspot_profile="hsprof1", wg_iface="wireguard1",
+                 admin_peers="", actor="web") -> int:
+    """Queue a new site. The server-side `./hubs reconcile` activates it (peer check, secret,
+    config validation, container, VPN rule). The web app never gets those privileges."""
+    cfg = settings(con)
+    site_id, name = (site_id or "").strip().lower(), (name or "").strip()[:80]
+    if not name:
+        raise HubsError("give the site a display name")
+    if con.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+        raise HubsError(f"site id '{site_id}' already exists")
+    validate_site_fields(con, site_id=site_id, nas_ip=nas_ip, alias=alias, cfg=cfg, peers=None)
+    for r in con.execute("SELECT site_id, nas_ip, radius_alias FROM site_requests WHERE status='pending'"):
+        if site_id == r["site_id"] or {nas_ip, alias} & {r["nas_ip"], r["radius_alias"]}:
+            raise HubsError(f"a pending request ('{r['site_id']}') already uses that id or address")
+    for v in (hotspot_profile, wg_iface):
+        if not PROFILE_RE.match(v or ""):
+            raise HubsError(f"invalid RouterOS name {v!r}")
+    peers = [p.strip() for p in (admin_peers or "").split(",") if p.strip()]
+    for p in peers:
+        try:
+            ipaddress.ip_address(p)
+        except ValueError:
+            raise HubsError(f"admin peer {p!r} is not an IP address")
+    with tx(con):
+        t = now()
+        cur = con.execute("""INSERT INTO site_requests(site_id,name,nas_ip,radius_alias,hotspot_profile,wg_iface,
+                             admin_peers,status,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                          (site_id, name, nas_ip, alias, hotspot_profile, wg_iface, ",".join(peers), "pending", actor, t, t))
+        audit(con, actor, "site.request", site_id, f"nas={nas_ip} alias={alias}")
+    return cur.lastrowid
+
+
+def site_requests(con, statuses=("pending", "failed")) -> list[sqlite3.Row]:
+    q = ",".join("?" * len(statuses))
+    return list(con.execute(f"SELECT * FROM site_requests WHERE status IN ({q}) ORDER BY id", statuses))
+
+
+def cancel_site_request(con, req_id: int, actor: str) -> None:
+    with tx(con):
+        r = con.execute("SELECT site_id FROM site_requests WHERE id=? AND status IN ('pending','failed')", (req_id,)).fetchone()
+        if not r:
+            raise HubsError("no such pending or failed request")
+        con.execute("UPDATE site_requests SET status='cancelled', updated_at=? WHERE id=?", (now(), req_id))
+        audit(con, actor, "site.request-cancel", r["site_id"])
+
+
+# --------------------------------------------------------------------------- admin accounts
+
+def _norm_sites(con, role: str, sites_csv) -> str:
+    if role == "platform":
+        return ""
+    ids = sorted({x.strip() for x in (sites_csv or []) if x.strip()} if isinstance(sites_csv, (list, tuple, set))
+                 else {x.strip() for x in (sites_csv or "").split(",") if x.strip()})
+    if not ids:
+        raise HubsError("a site admin needs at least one site")
+    for sid in ids:
+        get_site(con, sid)
+    return ",".join(ids)
+
+
+def _platform_left(con, without: str) -> int:
+    return con.execute("SELECT COUNT(*) FROM admins WHERE role='platform' AND disabled=0 AND username<>?",
+                       (without,)).fetchone()[0]
+
+
+def admin_create(con, username: str, role: str, sites, actor: str, password: str | None = None) -> str:
+    username = (username or "").strip().lower()
+    if not ADMIN_RE.match(username):
+        raise HubsError("admin username: 3-32 of a-z 0-9 . _ - (use the same name as in Insider Apps for single sign-on)")
+    if role not in ("platform", "site"):
+        raise HubsError("role must be platform or site")
+    pw = password or "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
+    if len(pw) < 12:
+        raise HubsError("admin password must be at least 12 characters")
+    with tx(con):
+        sites_s = _norm_sites(con, role, sites)
+        if con.execute("SELECT 1 FROM admins WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"admin '{username}' already exists")
+        con.execute("INSERT INTO admins(username,pw_hash,role,sites,created_at) VALUES(?,?,?,?,?)",
+                    (username, hash_admin_password(pw), role, sites_s, now()))
+        audit(con, actor, "admin.add", None, f"admin={username} role={role} sites={sites_s or '*'}")
+    return pw
+
+
+def admin_update(con, username: str, role: str, sites, actor: str) -> None:
+    with tx(con):
+        r = con.execute("SELECT * FROM admins WHERE username=?", (username,)).fetchone()
+        if not r:
+            raise HubsError(f"no admin '{username}'")
+        if role not in ("platform", "site"):
+            raise HubsError("role must be platform or site")
+        if r["role"] == "platform" and role != "platform" and not r["disabled"] and _platform_left(con, username) == 0:
+            raise HubsError("refused: this is the last active platform admin")
+        sites_s = _norm_sites(con, role, sites)
+        con.execute("UPDATE admins SET role=?, sites=? WHERE username=?", (role, sites_s, username))
+        con.execute("DELETE FROM admin_sessions WHERE username=?", (username,))  # re-login picks up new scope
+        audit(con, actor, "admin.update", None, f"admin={username} role={role} sites={sites_s or '*'}")
+
+
+def admin_set_disabled(con, username: str, disabled: bool, actor: str) -> None:
+    with tx(con):
+        r = con.execute("SELECT * FROM admins WHERE username=?", (username,)).fetchone()
+        if not r:
+            raise HubsError(f"no admin '{username}'")
+        if disabled and r["role"] == "platform" and _platform_left(con, username) == 0:
+            raise HubsError("refused: this is the last active platform admin")
+        con.execute("UPDATE admins SET disabled=? WHERE username=?", (1 if disabled else 0, username))
+        if disabled:
+            con.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
+        audit(con, actor, "admin.disable" if disabled else "admin.enable", None, f"admin={username}")
+
+
+def admin_reset_password(con, username: str, actor: str) -> str:
+    pw = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
+    with tx(con):
+        if con.execute("UPDATE admins SET pw_hash=?, failed=0, locked_until=0 WHERE username=?",
+                       (hash_admin_password(pw), username)).rowcount != 1:
+            raise HubsError(f"no admin '{username}'")
+        con.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
+        audit(con, actor, "admin.passwd", None, f"admin={username}")
+    return pw

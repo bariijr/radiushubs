@@ -81,7 +81,8 @@ main{max-width:1100px;margin:24px auto;padding:0 16px}
 .btn.alt,button.alt{background:#e4e4e7;color:var(--charcoal)}
 table{width:100%;border-collapse:collapse;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 th,td{padding:10px 12px;text-align:left;font-size:14px;border-bottom:1px solid #eee}th{background:#fafafa;color:var(--muted);font-weight:600}
-td form{display:inline}input{padding:9px 12px;border:1px solid #d4d4d8;border-radius:999px;font-size:14px}
+td form{display:inline}input,select{padding:9px 12px;border:1px solid #d4d4d8;border-radius:999px;font-size:14px}
+input[type=checkbox]{padding:0}textarea{border:1px solid #d4d4d8;border-radius:12px;padding:10px}
 .flash{padding:12px 16px;border-radius:12px;margin-bottom:16px;background:#fff;border-left:6px solid var(--red)}
 .ok{border-left-color:#16a34a}.pw{font-family:ui-monospace,monospace;font-size:18px;background:#f4f4f5;padding:4px 10px;border-radius:8px}
 .login{max-width:380px;margin:80px auto}.login .card{padding:28px}.login input{width:100%;margin:6px 0 14px}
@@ -123,11 +124,28 @@ class App(BaseHTTPRequestHandler):
         self.send(303, "", headers=h)
 
     def form(self) -> dict:
+        """Returns first values; all values are in self.multi (checkbox lists). Accepts
+        urlencoded and multipart (CSV upload). Max 1 MB."""
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 64 * 1024:
-            raise HubsError("request too large")
-        raw = self.rfile.read(n).decode("utf-8", "replace")
-        return {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+        if n > 1024 * 1024:
+            raise HubsError("request too large (max 1 MB)")
+        raw = self.rfile.read(n)
+        ctype = self.headers.get("Content-Type", "")
+        multi: dict[str, list[str]] = {}
+        if ctype.startswith("multipart/form-data"):
+            from email import policy
+            from email.parser import BytesParser
+            msg = BytesParser(policy=policy.HTTP).parsebytes(
+                b"Content-Type: " + ctype.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+            for part in msg.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                if name:
+                    data = part.get_payload(decode=True) or b""
+                    multi.setdefault(name, []).append(data.decode("utf-8-sig", "replace"))
+        else:
+            multi = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+        self.multi = multi
+        return {k: v[0] for k, v in multi.items()}
 
     def db(self):
         return core.control()
@@ -207,7 +225,7 @@ class App(BaseHTTPRequestHandler):
     def page(self, title, body, sess=None, code=200):
         nav = ""
         if sess:
-            audit = '<a href="/audit">Audit</a>' if sess["role"] == "platform" else ""
+            audit = '<a href="/admins">Admins</a><a href="/audit">Audit</a>' if sess["role"] == "platform" else ""
             nav = (f'<a href="{e(PORTAL_URL)}">Insider Apps</a><a href="/">Sites</a>{audit}<span class="sp"></span><span class="muted" style="color:#ccc">'
                    f'{e(sess["user"])} · {e(sess["role"])}</span>'
                    f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{e(sess["csrf"])}">'
@@ -239,10 +257,10 @@ class App(BaseHTTPRequestHandler):
                 return self.redirect("/login")
             if path == "/":
                 return self.dashboard(sess)
-            if path == "/audit":
+            if path in ("/audit", "/admins", "/sites/new"):
                 if sess["role"] != "platform":
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
-                return self.audit_page(sess)
+                return {"/audit": self.audit_page, "/admins": self.admins_page, "/sites/new": self.new_site_page}[path](sess)
             parts = path.strip("/").split("/")
             if len(parts) >= 2 and parts[0] == "site":
                 site = self.require_site(sess, parts[1])
@@ -250,6 +268,8 @@ class App(BaseHTTPRequestHandler):
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
                 if len(parts) == 2:
                     return self.site_page(sess, site)
+                if len(parts) == 3 and parts[2] == "import":
+                    return self.import_page(sess, site)
                 if len(parts) == 3 and parts[2] == "routeros.rsc" and sess["role"] == "platform":
                     return self.routeros(sess, site)
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
@@ -273,10 +293,16 @@ class App(BaseHTTPRequestHandler):
                 con.close()
                 return self.redirect("/login", {"Set-Cookie": self.cookie("", 0)})
             parts = path.strip("/").split("/")
+            if parts[0] in ("sites", "admins"):
+                if sess["role"] != "platform":
+                    return self.page("Not found", "<p>Not found.</p>", sess, 404)
+                return self.sites_action(sess, parts, f) if parts[0] == "sites" else self.admins_action(sess, parts, f)
             if len(parts) >= 3 and parts[0] == "site":
                 site = self.require_site(sess, parts[1])
                 if not site:
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
+                if parts[2:] == ["import"]:
+                    return self.import_action(sess, site, f)
                 return self.site_action(sess, site, parts[2:], f)
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
         except HubsError as ex:
@@ -337,7 +363,23 @@ class App(BaseHTTPRequestHandler):
 <span>Last auth</span><span>{e(st['last_auth'] or 'never')} {e(st['last_auth_result'] or '')}</span>
 <span>Last accounting</span><span>{e(st['last_acct'] or 'never')}</span></div>
 <p><a class="btn" href="/site/{e(s['id'])}">Manage users</a></p></div>""")
-        body = '<h1>Sites</h1><div class="cards">' + ("".join(cards) or "<p>No sites assigned to you.</p>") + "</div>"
+        top, reqs = "", ""
+        if sess["role"] == "platform":
+            top = '<p><a class="btn" href="/sites/new">+ Add site</a></p>'
+            con = self.db()
+            rows = core.site_requests(con)
+            con.close()
+            for r in rows:
+                pending = r["status"] == "pending"
+                msg = ("Waiting for the server to activate it (usually within 2 minutes)." if pending
+                       else f"Activation failed: {e(r['error'])}")
+                reqs += (f'<div class="card" style="border-top-color:{"#a1a1aa" if pending else "#ED1F27"}"><h2>{e(r["name"])} '
+                         f'<span class="tag {"" if pending else "off"}">{e(r["status"])}</span></h2>'
+                         f'<div class="kv"><span>Site id</span><span>{e(r["site_id"])}</span><span>Router (NAS)</span><span>{e(r["nas_ip"])}</span>'
+                         f'<span>RADIUS</span><span>{e(r["radius_alias"])}</span></div><p class="muted">{msg}</p>'
+                         f'<form method="post" action="/sites/requests/{int(r["id"])}/cancel"><input type="hidden" name="csrf" value="{e(sess["csrf"])}">'
+                         f'<button class="alt">{"Cancel" if pending else "Dismiss"}</button></form></div>')
+        body = (f'<h1>Sites</h1>{top}<div class="cards">' + ("".join(cards) or "<p>No sites assigned to you.</p>") + reqs + "</div>")
         self.page("Sites", body, sess)
 
     def site_page(self, sess, site, flash=""):
@@ -357,7 +399,8 @@ class App(BaseHTTPRequestHandler):
         rsc = (f'<a class="btn alt" href="/site/{sid}/routeros.rsc">Download RouterOS script</a>'
                if sess["role"] == "platform" else "")
         body = f"""{flash}<h1>{e(site['name'])}</h1>
-<p class="muted">Router {e(site['nas_ip'])} → RADIUS {e(site['radius_alias'])} · one device per account · {rsc}</p>
+<p class="muted">Router {e(site['nas_ip'])} → RADIUS {e(site['radius_alias'])} · one device per account ·
+<a class="btn alt" href="/site/{sid}/import">Bulk import (CSV)</a> {rsc}</p>
 <div class="card" style="margin-bottom:16px"><form method="post" action="/site/{sid}/user/add">
 <input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._@-]{{1,64}}">
 <input name="note" placeholder="note (optional, no personal data needed)"> <button>Add user</button>
@@ -398,6 +441,160 @@ class App(BaseHTTPRequestHandler):
     def pw_flash(u, pw, what):
         return (f'<div class="flash ok">User <b>{e(u)}</b> {what}. Password (shown once, give it privately): '
                 f'<span class="pw">{e(pw)}</span></div>')
+
+    # ------------------------------------------------------------------ add site (platform)
+    def new_site_page(self, sess, flash="", v=None):
+        v = v or {}
+        con = self.db()
+        alias = v.get("radius_alias") or core.next_free_alias(con)
+        cidr = core.settings(con)["vpn_cidr"]
+        con.close()
+        fld = lambda n, label, ph="", val="", req=True, hint="": (
+            f'<label style="display:block;margin:10px 0"><b>{label}</b><br><input name="{n}" value="{e(v.get(n, val))}" '
+            f'placeholder="{e(ph)}" {"required" if req else ""} style="width:100%;max-width:420px">'
+            f'<br><span class="muted">{hint}</span></label>')
+        body = f"""{flash}<h1>Add site</h1><div class="card"><form method="post" action="/sites/new">
+<input type="hidden" name="csrf" value="{e(sess['csrf'])}">
+{fld("name", "Display name", "Client Name")}
+{fld("site_id", "Site id", "client-name", hint="Permanent. 3-32 lowercase letters, digits, dashes.")}
+{fld("nas_ip", "Router VPN address (NAS)", "10.8.0.14", hint=f"The router's WireGuard client address in {e(cidr)} (create it in WireGuard VPN first). Checked against live VPN peers on activation.")}
+{fld("radius_alias", "Hubs RADIUS address for this site", "", alias, hint="Suggested next free address. Must not be a VPN client address.")}
+{fld("hotspot_profile", "Router HotSpot server profile", "hsprof1", "hsprof1", hint="From /ip hotspot profile print")}
+{fld("wg_iface", "Router WireGuard interface", "wireguard1", "wireguard1")}
+{fld("admin_peers", "Admin VPN addresses allowed to WinBox (optional)", "10.8.0.4", req=False, hint="Comma separated")}
+<button>Request site</button> <a class="btn alt" href="/">Cancel</a>
+<p class="muted">The server activates the site (secret, RADIUS container, VPN rule) within about 2 minutes;
+the router script is then available on the site page.</p></form></div>"""
+        self.page("Add site", body, sess)
+
+    def sites_action(self, sess, parts, f):
+        con = self.db()
+        actor = f"web:{sess['user']}"
+        try:
+            if parts == ["sites", "new"]:
+                try:
+                    core.request_site(con, site_id=f.get("site_id", ""), name=f.get("name", ""), nas_ip=f.get("nas_ip", "").strip(),
+                                      alias=f.get("radius_alias", "").strip(), hotspot_profile=f.get("hotspot_profile", "").strip(),
+                                      wg_iface=f.get("wg_iface", "").strip(), admin_peers=f.get("admin_peers", ""), actor=actor)
+                except HubsError as ex:
+                    return self.new_site_page(sess, f'<div class="flash">{e(ex)}</div>', f)
+                return self.redirect("/")
+            if len(parts) == 4 and parts[1] == "requests" and parts[3] == "cancel" and parts[2].isdigit():
+                core.cancel_site_request(con, int(parts[2]), actor)
+                return self.redirect("/")
+            return self.page("Not found", "<p>Not found.</p>", sess, 404)
+        finally:
+            con.close()
+
+    # ------------------------------------------------------------------ bulk import
+    def import_page(self, sess, site, flash="", csv_text="", confirm=False, summary=""):
+        sid = e(site["id"])
+        csrf = e(sess["csrf"])
+        if confirm:
+            form = f"""<div class="flash ok">{summary}</div><form method="post" action="/site/{sid}/import">
+<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="step" value="commit">
+<textarea name="csv" readonly rows="10" style="width:100%;font-family:monospace">{e(csv_text)}</textarea>
+<p><button>Import now</button> <a class="btn alt" href="/site/{sid}/import">Change file</a></p></form>"""
+        else:
+            form = f"""<form method="post" action="/site/{sid}/import" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="step" value="preview">
+<p><b>Upload a CSV file</b> <input type="file" name="file" accept=".csv,text/csv"></p>
+<p><b>or paste it</b><br><textarea name="csv" rows="10" style="width:100%;font-family:monospace"
+ placeholder="username,password,note&#10;alice,,Room 12&#10;bob,Sunrise2026,Reception">{e(csv_text)}</textarea></p>
+<p><button>Check file</button> <a class="btn alt" href="/site/{sid}">Back</a></p></form>"""
+        body = f"""{flash}<h1>Bulk import · {e(site['name'])}</h1><div class="card">
+<p class="muted">Columns: <code>username,password,note</code> with a header row. Leave password empty to generate one.
+Usernames: letters, digits, . _ @ - (no spaces). Passwords: 6-64 characters, no spaces. Nothing is imported until you
+confirm, and nothing at all if any row is wrong. Generated passwords are shown once.</p>{form}</div>"""
+        self.page("Bulk import", body, sess)
+
+    def import_action(self, sess, site, f):
+        text = next((x for x in self.multi.get("file", []) if x.strip()), "") or f.get("csv", "")
+        if not text.strip():
+            return self.import_page(sess, site, '<div class="flash">Choose a file or paste CSV text.</div>')
+        try:
+            rows = core.parse_import_csv(site["id"], text)
+        except HubsError as ex:
+            return self.import_page(sess, site, f'<div class="flash" style="white-space:pre-wrap">{e(ex)}</div>', text)
+        gen = sum(1 for r in rows if not r["password"])
+        if f.get("step") != "commit":
+            return self.import_page(sess, site, csv_text=text, confirm=True,
+                                    summary=f"{len(rows)} valid user(s): {len(rows) - gen} with a password, {gen} to generate. Check and confirm.")
+        generated = core.import_users(site["id"], rows)
+        con = self.db()
+        with core.tx(con):
+            core.audit(con, f"web:{sess['user']}", "user.import", site["id"], f"rows={len(rows)} generated={len(generated)}")
+        con.close()
+        out = ""
+        if generated:
+            lines = "username,password\n" + "".join(f"{u},{p}\n" for u, p in generated)
+            out = (f'<p><b>Generated passwords (shown once; copy them now and hand them over privately):</b></p>'
+                   f'<textarea readonly rows="{min(20, len(generated) + 2)}" style="width:100%;font-family:monospace">{e(lines)}</textarea>')
+        flash = f'<div class="flash ok">Imported {len(rows)} user(s).{out}</div>'
+        return self.site_page(sess, site, flash)
+
+    # ------------------------------------------------------------------ admins (platform)
+    def site_checks(self, name, selected):
+        con = self.db()
+        rows = core.sites(con)
+        con.close()
+        return " ".join(f'<label style="margin-right:10px"><input type="checkbox" name="{name}" value="{e(s["id"])}"'
+                        f'{" checked" if s["id"] in selected else ""}> {e(s["name"])}</label>' for s in rows) or "<i>no sites yet</i>"
+
+    def admins_page(self, sess, flash=""):
+        con = self.db()
+        admins = con.execute("SELECT username, role, sites, disabled FROM admins ORDER BY role, username").fetchall()
+        con.close()
+        csrf = e(sess["csrf"])
+        rows = []
+        for a in admins:
+            un, q = e(a["username"]), urllib.parse.quote(a["username"], safe="")
+            mine = [x for x in a["sites"].split(",") if x]
+            toggle = ("enable", "Enable") if a["disabled"] else ("disable", "Disable")
+            rows.append(f"""<tr><td><b>{un}</b>{' <span class="tag off">disabled</span>' if a['disabled'] else ''}</td><td>
+<form method="post" action="/admins/{q}/update"><input type="hidden" name="csrf" value="{csrf}">
+<select name="role"><option value="site"{' selected' if a['role'] == 'site' else ''}>Site admin</option>
+<option value="platform"{' selected' if a['role'] == 'platform' else ''}>Platform admin (all sites)</option></select><br>
+<span class="muted">Sites (site admins only):</span> {self.site_checks('sites', mine)}<br><button class="alt">Save</button></form></td><td>
+<form method="post" action="/admins/{q}/{toggle[0]}"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">{toggle[1]}</button></form>
+<form method="post" action="/admins/{q}/reset"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Reset password</button></form>
+</td></tr>""")
+        body = f"""{flash}<h1>Admins</h1>
+<div class="card" style="margin-bottom:16px"><h2>Add admin</h2><form method="post" action="/admins/new">
+<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[a-z0-9._-]{{3,32}}">
+<select name="role"><option value="site">Site admin</option><option value="platform">Platform admin (all sites)</option></select>
+<p><span class="muted">Sites they manage:</span> {self.site_checks('sites', [])}</p><button>Add admin</button>
+<p class="muted">Use the same username as in Insider Apps and grant them the Hubs app there: they then sign in once, through
+the portal. A Hubs password is also generated (shown once) as a fallback login.</p></form></div>
+<table><tr><th>Admin</th><th>Role and sites</th><th></th></tr>{''.join(rows)}</table>"""
+        self.page("Admins", body, sess)
+
+    def admins_action(self, sess, parts, f):
+        con = self.db()
+        actor = f"web:{sess['user']}"
+        try:
+            if parts == ["admins", "new"]:
+                pw = core.admin_create(con, f.get("username", ""), f.get("role", "site"), self.multi.get("sites", []), actor)
+                u = f.get("username", "").strip().lower()
+                return self.admins_page(sess, f'<div class="flash ok">Admin <b>{e(u)}</b> added. Fallback password (shown once): '
+                                              f'<span class="pw">{e(pw)}</span></div>')
+            if len(parts) == 3:
+                u, act = urllib.parse.unquote(parts[1]), parts[2]
+                if act == "update":
+                    core.admin_update(con, u, f.get("role", "site"), self.multi.get("sites", []), actor)
+                    return self.admins_page(sess, f'<div class="flash ok">Saved <b>{e(u)}</b>. Their next page load uses the new access.</div>')
+                if act in ("disable", "enable"):
+                    core.admin_set_disabled(con, u, act == "disable", actor)
+                    return self.redirect("/admins")
+                if act == "reset":
+                    pw = core.admin_reset_password(con, u, actor)
+                    return self.admins_page(sess, f'<div class="flash ok">New password for <b>{e(u)}</b> (shown once): '
+                                                  f'<span class="pw">{e(pw)}</span></div>')
+            return self.page("Not found", "<p>Not found.</p>", sess, 404)
+        except HubsError as ex:
+            return self.admins_page(sess, f'<div class="flash">{e(ex)}</div>')
+        finally:
+            con.close()
 
     def routeros(self, sess, site):
         p = core.site_dir(site["id"]) / "routeros" / f"{site['id']}.rsc"

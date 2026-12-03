@@ -6,6 +6,7 @@ import sys
 import urllib.parse
 
 BASE, PU, PP, SU, SP, OUT, PSEC = sys.argv[1:8]
+PHASE = sys.argv[8] if len(sys.argv) > 8 else "1"
 host = urllib.parse.urlparse(BASE).netloc
 results = []
 
@@ -39,6 +40,20 @@ class Client:
             self.cookie = sc.split(";")[0]
         return r.status, data, r
 
+    def multipart(self, path, fields, files):
+        b = "----hubstest" + str(id(self))
+        parts = []
+        for k, v in fields.items():
+            parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n')
+        for k, (fn, data) in files.items():
+            parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: text/csv\r\n\r\n{data}\r\n')
+        body = ("".join(parts) + f"--{b}--\r\n").encode()
+        c = http.client.HTTPConnection(host, timeout=10)
+        c.request("POST", path, body=body, headers={"Host": host, "Cookie": self.cookie or "", "Origin": f"https://{host}",
+                                                    "Content-Type": f"multipart/form-data; boundary={b}"})
+        r = c.getresponse()
+        return r.status, r.read().decode(), r
+
     def login(self, u, p):
         return self.req("POST", "/login", {"username": u, "password": p})
 
@@ -47,6 +62,32 @@ class Client:
         m = re.search(r'name="csrf" value="([^"]+)"', d)
         return m.group(1) if m else ""
 
+
+def phase2():
+    """After `./hubs reconcile` activated site-3."""
+    p = Client(); p.login(PU, PP)
+    s, d, _ = p.req("GET", "/")
+    check("reconcile: requested site is now an active site card", "Site 3 (web)" in d and "pending" not in d)
+    tok = p.csrf("/admins")
+    s, d, _ = p.req("POST", "/admins/s3admin/update", {"csrf": tok, "role": "site", "sites": "site-3"})
+    check("platform assigns s3admin to site-3 only", s == 200 and "Saved" in d)
+    a = Client(); s, d, _ = a.login("s3admin", open(OUT + ".s3").read().strip())
+    s, d, _ = a.req("GET", "/")
+    check("s3admin now sees only site-3", "Site 3 (web)" in d and "Site 2" not in d)
+    s, d, _ = a.req("GET", "/site/site-2")
+    check("s3admin lost access to site-2", s == 404)
+    tok = a.csrf("/site/site-3/import")
+    s, d, _ = a.multipart("/site/site-3/import", {"csrf": tok, "step": "preview"}, {"file": ("u.csv", "username,password,note\nwifi1,,\nwifi2,Secret-2026,\n")})
+    s, d, _ = a.req("POST", "/site/site-3/import", {"csrf": tok, "step": "commit", "csv": "username,password,note\nwifi1,,\nwifi2,Secret-2026,\n"})
+    m = re.search(r"wifi1,([a-z0-9]+)", d)
+    check("site admin bulk-imports into new site", s == 200 and "Imported 2 user(s)" in d and m is not None)
+    if m:
+        open(OUT, "w").write(m.group(1))
+    sys.exit(0 if all(results) else 1)
+
+
+if PHASE == "2":
+    phase2()
 
 anon = Client()
 s, d, r = anon.req("GET", "/")
@@ -118,6 +159,67 @@ for _ in range(5):
     lk.login(SU, "wrong-password-xx")
 s, d, _ = lk.login(SU, SP)
 check("account locks after 5 failures (even with right password)", s == 401 and "locked" in d)
+
+# ---- add site (platform only; activated server-side)
+sa2 = Client({"X-Portal-User": SU, "X-Portal-Secret": PSEC})  # password login is locked by the lockout test above
+sa2.req("GET", "/")
+s, d, _ = sa2.req("GET", "/sites/new")
+check("site admin cannot open Add site", s == 404)
+s, d, _ = sa2.req("POST", "/sites/new", {"csrf": sa2.csrf("/"), "site_id": "evil", "name": "x", "nas_ip": "10.98.0.66", "radius_alias": "10.98.0.110"})
+check("site admin cannot request a site", s == 404)
+p = Client(); p.login(PU, PP)
+s, d, _ = p.req("GET", "/sites/new")
+check("Add site form suggests next free RADIUS address", s == 200 and 'value="10.98.0.103"' in d)
+tok = p.csrf("/sites/new")
+s, d, _ = p.req("POST", "/sites/new", {"csrf": tok, "site_id": "dup", "name": "Dup", "nas_ip": "10.98.0.20", "radius_alias": "10.98.0.101",
+                                        "hotspot_profile": "hsprof1", "wg_iface": "wireguard1"})
+check("duplicate RADIUS address refused with message", s == 200 and "already used by site" in d)
+s, d, _ = p.req("POST", "/sites/new", {"csrf": tok, "site_id": "Bad Id", "name": "x", "nas_ip": "10.98.0.20", "radius_alias": "10.98.0.104",
+                                        "hotspot_profile": "hsprof1", "wg_iface": "wireguard1"})
+check("invalid site id refused", s == 200 and "site id" in d)
+s, d, r = p.req("POST", "/sites/new", {"csrf": tok, "site_id": "site-3", "name": "Site 3 (web)", "nas_ip": "10.98.0.15",
+                                        "radius_alias": "10.98.0.103", "hotspot_profile": "hsprof1", "wg_iface": "wireguard1", "admin_peers": "10.98.0.4"})
+s, d, _ = p.req("GET", "/")
+check("site request shown as pending on dashboard", "Site 3 (web)" in d and "pending" in d)
+
+# ---- admin management (platform only)
+s, d, _ = sa2.req("GET", "/admins")
+check("site admin cannot open Admins", s == 404)
+s, d, _ = sa2.req("POST", "/admins/new", {"csrf": sa2.csrf("/"), "username": "x1x", "role": "platform"})
+check("site admin cannot create admins", s == 404)
+tok = p.csrf("/admins")
+s, d, _ = p.req("POST", "/admins/new", {"csrf": tok, "username": "s3admin", "role": "site"})
+check("site admin without sites refused", "at least one site" in d)
+s, d, _ = p.req("POST", "/admins/new", {"csrf": tok, "username": "s3admin", "role": "site", "sites": "site-2"})
+m = re.search(r'<span class="pw">([^<]+)</span>', d)
+check("platform creates site admin; password shown once", m is not None)
+if m:
+    open(OUT + ".s3", "w").write(m.group(1))
+s3 = Client(); s3.login("s3admin", m.group(1) if m else "x")
+s, d, _ = s3.req("GET", "/")
+check("new site admin sees only assigned site", "Site 2" in d and "AM Electrical" not in d)
+s, d, _ = p.req("POST", f"/admins/{PU}/disable", {"csrf": tok})
+check("last platform admin cannot disable self", "last active platform admin" in d)
+s, d, _ = p.req("POST", f"/admins/{PU}/update", {"csrf": tok, "role": "site", "sites": "site-2"})
+check("last platform admin cannot demote self", "last active platform admin" in d)
+
+# ---- bulk import (site admin, own site)
+tok = sa2.csrf("/site/site-2/import")
+s, d, _ = sa2.req("POST", "/site/site-2/import", {"csrf": tok, "step": "preview", "csv": "username,password\nok1,abcdef12\nbad user,x\nok1,abcdef12\n"})
+check("import errors listed, nothing written", "line 3" in d and "line 4" in d and "duplicate" in d)
+s, d, _ = sa2.req("GET", "/site/site-2")
+check("no partial import", "ok1" not in d)
+csvtxt = "username,password,note\nbulk1,,gen\nbulk2,Bulk-pass-1,given\nbulk3,,gen\n"
+s, d, _ = sa2.multipart("/site/site-2/import", {"csrf": tok, "step": "preview"}, {"file": ("users.csv", csvtxt)})
+check("file upload preview asks for confirmation", s == 200 and "3 valid user(s)" in d and "Import now" in d)
+s, d, _ = sa2.req("GET", "/site/site-2")
+check("preview writes nothing", "bulk1" not in d)
+s, d, _ = sa2.req("POST", "/site/site-2/import", {"csrf": tok, "step": "commit", "csv": csvtxt})
+check("commit imports and shows generated passwords once", "Imported 3 user(s)" in d and re.search(r"bulk1,[a-z0-9]{8}", d) and "bulk2,Bulk-pass-1" not in d)
+s, d, _ = sa2.req("GET", "/site/site-2")
+check("imported users listed, passwords not", "bulk3" in d and "Bulk-pass-1" not in d)
+s, d, _ = sa2.req("POST", "/site/am-electrical/import", {"csrf": tok, "step": "commit", "csv": csvtxt})
+check("site admin cannot import into another site", s == 404)
 
 # ---- Insider Apps single sign-on (portal gate headers)
 sso = Client({"X-Portal-User": "s2admin", "X-Portal-Secret": PSEC})

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import ipaddress
 import json
@@ -316,6 +317,8 @@ def cmd_site(a):
     if a.action == "list":
         for s in core.sites(con):
             out(f"{s['id']:<20} {s['name']:<24} NAS {s['nas_ip']:<15} RADIUS {s['radius_alias']:<15} container {s['container_ip']}")
+        for r in core.site_requests(con):
+            out(f"{r['site_id']:<20} {r['name']:<24} NAS {r['nas_ip']:<15} RADIUS {r['radius_alias']:<15} {r['status'].upper()} {r['error']}")
         return
     if a.action == "add":
         cfg = core.settings(con)
@@ -425,7 +428,9 @@ def cmd_admin(a):
         return
     if not core.ADMIN_RE.match(a.username or ""):
         raise HubsError("admin username: 3-32 of a-z 0-9 . _ -")
+    a.role_set = a.role
     if a.action == "add":
+        a.role = a.role or "site"
         if a.role == "site":
             if not a.sites:
                 raise HubsError("site admins need --sites id1,id2")
@@ -449,11 +454,15 @@ def cmd_admin(a):
             core.audit(con, ACTOR, "admin.passwd", None, f"admin={a.username}")
         out("password changed; existing sessions signed out")
     elif a.action in ("disable", "enable"):
-        with core.tx(con):
-            con.execute("UPDATE admins SET disabled=? WHERE username=?", (1 if a.action == "disable" else 0, a.username))
-            con.execute("DELETE FROM admin_sessions WHERE username=?", (a.username,))
-            core.audit(con, ACTOR, f"admin.{a.action}", None, f"admin={a.username}")
+        core.admin_set_disabled(con, a.username, a.action == "disable", ACTOR)
         out(f"admin {a.username} {a.action}d")
+    elif a.action == "set":
+        cur = con.execute("SELECT role, sites FROM admins WHERE username=?", (a.username,)).fetchone()
+        if not cur:
+            raise HubsError(f"no admin {a.username}")
+        role = a.role_set or cur["role"]
+        core.admin_update(con, a.username, role, a.sites if a.sites is not None else cur["sites"], ACTOR)
+        out(f"admin {a.username}: role={role} sites={a.sites if a.sites is not None else cur['sites'] or '*'}")
 
 
 def _read_new_password(a):
@@ -583,6 +592,59 @@ def cmd_prune(a):
         out(f"{s['id']}: removed {n1} post-auth and {n2} closed accounting rows")
 
 
+def _container_exists(name: str) -> bool:
+    return run(["docker", "inspect", name], check=False).returncode == 0
+
+
+def cmd_reconcile(a):
+    """Server-side worker (cron, e.g. every 2 min). Activates sites requested in the website,
+    re-applies the wg-easy forwarding rules, closes stale sessions. Safe to run any time."""
+    con = core.control()
+    cfg = core.settings(con)
+    added = []
+    for r in core.site_requests(con, ("pending",)):
+        sid = r["site_id"]
+        try:
+            peers = None if cfg.get("peer_check", "1") == "0" else wg_peers(cfg)
+            with core.config_lock():
+                core.site_add(con, site_id=sid, name=r["name"], nas_ip=r["nas_ip"], alias=r["radius_alias"],
+                              peers=peers, actor=f"reconcile (requested by {r['requested_by']})",
+                              hotspot_profile=r["hotspot_profile"], wg_iface=r["wg_iface"], admin_peers=r["admin_peers"])
+            with core.tx(con):
+                con.execute("UPDATE site_requests SET status='done', error='', updated_at=? WHERE id=?", (core.now(), r["id"]))
+            added.append(sid)
+        except HubsError as ex:
+            with core.tx(con):
+                con.execute("UPDATE site_requests SET status='failed', error=?, updated_at=? WHERE id=?",
+                            (str(ex)[:400], core.now(), r["id"]))
+                core.audit(con, "reconcile", "site.request-failed", sid, str(ex)[:200])
+            print(f"hubs: site request {sid} failed: {ex}", file=sys.stderr)
+    if added:
+        with core.config_lock():
+            render_all(con)
+        compose("up", "-d", "--no-build", *[f"radius-{sid}" for sid in added])
+        if _container_exists(f"{cfg['project']}_admin"):
+            compose("up", "-d", "--no-build", "admin")  # new site DB mount
+        out(f"activated: {', '.join(added)}")
+    if cfg["mode"] == "wg-easy":
+        try:
+            vpn_link(con, apply=True)
+            probs = vpn_link(con, apply=False)
+            if probs:
+                print("hubs: vpn-link problems: " + "; ".join(probs), file=sys.stderr)
+        except HubsError as ex:
+            print(f"hubs: vpn-link: {ex}", file=sys.stderr)
+    if a.close_stale:
+        for s in core.sites(con):
+            with contextlib.suppress(HubsError):
+                n = core.close_stale(s["id"], a.close_stale)
+                if n:
+                    with core.tx(con):
+                        core.audit(con, "reconcile", "sessions.close-stale", s["id"], f"closed={n}")
+    if not a.quiet and not added:
+        out("reconcile: nothing to activate; vpn-link checked")
+
+
 def cmd_config(a):
     con = core.control()
     if a.action == "show":
@@ -643,9 +705,9 @@ def main(argv=None):
     p.set_defaults(fn=cmd_import)
 
     p = sp.add_parser("admin", help="web admin accounts: list|add|passwd|disable|enable")
-    p.add_argument("action", choices=["list", "add", "passwd", "disable", "enable"])
+    p.add_argument("action", choices=["list", "add", "set", "passwd", "disable", "enable"])
     p.add_argument("username", nargs="?")
-    p.add_argument("--role", choices=["platform", "site"], default="site"); p.add_argument("--sites")
+    p.add_argument("--role", choices=["platform", "site"], default=None); p.add_argument("--sites")
     p.add_argument("--password-stdin", action="store_true")
     p.set_defaults(fn=cmd_admin)
 
@@ -667,6 +729,11 @@ def main(argv=None):
     p = sp.add_parser("backup", help="consistent backup tar of DBs and secrets (0600)")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_backup)
+
+    p = sp.add_parser("reconcile", help="cron worker: activate website site requests, re-apply vpn-link, close stale sessions")
+    p.add_argument("--close-stale", type=int, default=900, help="seconds without accounting update (0 = off)")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_reconcile)
 
     p = sp.add_parser("prune", help="retention: drop old post-auth (default 90d) and closed accounting (default 400d)")
     p.add_argument("--postauth-days", type=int, default=90); p.add_argument("--acct-days", type=int, default=400)

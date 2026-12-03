@@ -128,7 +128,9 @@ Fill this in from the live VPN. `./hubs setup` refuses addresses that are unassi
 ./hubs import <site> users.csv --passwords-out F   # all-or-nothing; generated passwords to F (0600)
 
 ./hubs admin add <name> --role platform|site [--sites a,b]
+./hubs admin set <name> [--role platform|site] [--sites a,b]   # change role / assigned sites
 ./hubs admin passwd|disable|enable <name>; ./hubs admin list
+./hubs reconcile [--quiet] [--close-stale 900]     # cron worker: activate web site requests, vpn-link, stale sessions
 ./hubs routeros <site> [--out F]                   # RouterOS .rsc (0600, contains secret)
 ./hubs sessions <site> [--all] [--close-stale SECONDS]
 ./hubs backup [--out F]; ./hubs prune [--postauth-days 90] [--acct-days 400]
@@ -169,6 +171,23 @@ The Level 4 local session cap becomes one session per account in Hubs. Anything 
 After creating or recreating `hubs_admin`, run `docker exec nginx_proxy_manager nginx -s reload`, because NPM caches upstream IPs.
 
 **Portal tile** (apps.insider.co.tz): a superuser adds an app with key `hubs`, name `Hubs`, URL `https://hubs.insider.co.tz`. To also put Hubs behind the portal's single login, paste `insider/portal/npm-gate/gate.conf.template` into the Hubs proxy host's Advanced tab, with `__APP__` = `hubs` and `__SECRET__` = the header secret. Hubs keeps its own login on top of that, and does not trust `X-Portal-User`.
+
+### Managing from the website
+
+**Platform admins** can:
+
+- **Add a site** with **+ Add site** on the Sites page. The form suggests the next free RADIUS address. The site shows as *pending* until the server activates it: the server-side worker `./hubs reconcile` checks the router against the live WireGuard peers, generates the secret, validates the config, starts the container and adds the VPN rule. It runs from cron, typically every 2 minutes. On failure the card shows the reason, for example "NAS IP is not assigned to any WireGuard peer". The website itself never gets Docker or VPN privileges.
+- **Manage admins** on the **Admins** page: create site admins and tick the sites each one manages, change role, disable or enable, and reset the fallback password (shown once). Use the same username as in Insider Apps so they sign in through the portal. The last active platform admin can't be disabled or demoted.
+
+**Every admin, for their own sites,** can use **Bulk import (CSV)** on the site page. Upload a file or paste text with the columns `username,password,note`, check it, then confirm. If any row is wrong, nothing is imported; generated passwords are shown once.
+
+Install the worker (one cron line does everything):
+
+```
+*/2 * * * * cd /opt/stacks/radiushubs/hubs && ./hubs reconcile --quiet >> var/cron.log 2>&1
+```
+
+Each run activates pending sites, re-applies the wg-easy rules if wg-easy restarted, and closes sessions with no accounting update for 15 minutes (`--close-stale 900`).
 
 The website offers:
 
