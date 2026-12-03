@@ -32,6 +32,11 @@ SESSION_TTL = 8 * 3600
 LOCK_AFTER, LOCK_SECONDS = 5, 15 * 60
 IP_WINDOW, IP_MAX = 15 * 60, 20
 PORT = int(os.environ.get("HUBS_ADMIN_PORT", "8080"))
+# Insider Apps single sign-on: NPM's auth_request gate (apps.insider.co.tz) sends
+# X-Portal-User plus X-Portal-Secret. Trusted only when the secret matches, and only
+# for usernames that also exist as enabled Hubs admins (roles/scope stay in Hubs).
+PORTAL_SECRET = os.environ.get("HUBS_PORTAL_SECRET", "")
+PORTAL_URL = os.environ.get("HUBS_PORTAL_URL", "https://apps.insider.co.tz")
 
 _ip_hits: dict[str, list[float]] = {}
 _ip_lock = threading.Lock()
@@ -64,7 +69,7 @@ def fmt_ts(v) -> str:
 CSS = """
 :root{--charcoal:#2B2D31;--red:#ED1F27;--btn:#D0161D;--bg:#f4f4f5;--muted:#6b6e76}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--charcoal)}
-header{background:var(--charcoal);color:#fff;padding:14px 24px;display:flex;align-items:center;gap:16px;
+header a{margin-right:14px}header{background:var(--charcoal);color:#fff;padding:14px 24px;display:flex;align-items:center;gap:16px;
   border-bottom:6px solid var(--red);background-image:repeating-linear-gradient(135deg,transparent 0 22px,rgba(237,31,39,.12) 22px 30px)}
 header b{font-size:20px;letter-spacing:.5px}header .sp{flex:1}header a{color:#fff;text-decoration:none;opacity:.9}
 main{max-width:1100px;margin:24px auto;padding:0 16px}
@@ -143,6 +148,40 @@ class App(BaseHTTPRequestHandler):
         return {"user": r["username"], "role": r["role"], "csrf": r["csrf"], "token_hash": th,
                 "sites": None if r["role"] == "platform" else [s for s in r["sites"].split(",") if s]}
 
+    def portal_user(self):
+        """Username asserted by the portal gate, or None."""
+        if not PORTAL_SECRET:
+            return None
+        got = self.headers.get("X-Portal-Secret", "")
+        user = (self.headers.get("X-Portal-User") or "").strip().lower()
+        if not user or not secrets.compare_digest(got.encode(), PORTAL_SECRET.encode()):
+            return None
+        return user if core.ADMIN_RE.match(user) else None
+
+    def portal_sign_in(self, path):
+        """Create a normal Hubs session for a portal-authenticated admin, then reload."""
+        u = self.portal_user()
+        if not u:
+            return False
+        con = self.db()
+        r = con.execute("SELECT disabled FROM admins WHERE username=?", (u,)).fetchone()
+        if not r or r["disabled"]:
+            con.close()
+            self.page("No Hubs access", f'<div class="card"><h2>No Hubs access</h2><p>You are signed in to Insider Apps as '
+                      f'<b>{e(u)}</b>, but that name is not a Hubs admin. Ask a Hubs platform admin to run '
+                      f'<code>./hubs admin add {e(u)}</code>.</p><p><a class="btn alt" href="{e(PORTAL_URL)}">Back to Insider Apps</a></p></div>',
+                      code=403)
+            return True
+        token, t = secrets.token_urlsafe(32), core.now()
+        with core.tx(con):
+            con.execute("INSERT INTO admin_sessions(token_hash,username,csrf,created_at,expires_at) VALUES(?,?,?,?,?)",
+                        (hashlib.sha256(token.encode()).hexdigest(), u, secrets.token_urlsafe(24), t, t + SESSION_TTL))
+            core.audit(con, f"web:{u}", "admin.login", None, f"via=portal ip={self.client_ip()}")
+        con.close()
+        safe = path if path.startswith("/") and not path.startswith("//") else "/"
+        self.redirect(safe, {"Set-Cookie": self.cookie(token, SESSION_TTL)})
+        return True
+
     def scoped_sites(self, sess):
         con = self.db()
         rows = core.sites(con)
@@ -169,7 +208,7 @@ class App(BaseHTTPRequestHandler):
         nav = ""
         if sess:
             audit = '<a href="/audit">Audit</a>' if sess["role"] == "platform" else ""
-            nav = (f'<a href="/">Sites</a>{audit}<span class="sp"></span><span class="muted" style="color:#ccc">'
+            nav = (f'<a href="{e(PORTAL_URL)}">Insider Apps</a><a href="/">Sites</a>{audit}<span class="sp"></span><span class="muted" style="color:#ccc">'
                    f'{e(sess["user"])} · {e(sess["role"])}</span>'
                    f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{e(sess["csrf"])}">'
                    f'<button class="alt">Sign out</button></form>')
@@ -188,7 +227,13 @@ class App(BaseHTTPRequestHandler):
             if path == "/app.css":
                 return self.send(200, CSS, "text/css")
             sess = self.session()
+            if sess and self.portal_user() and self.portal_user() != sess["user"]:
+                sess = None  # portal user changed: do not keep the other admin's session
+            if not sess and path != "/login" and self.portal_sign_in(self.path):
+                return
             if path == "/login":
+                if not sess and self.portal_sign_in("/"):
+                    return
                 return self.login_page()
             if not sess:
                 return self.redirect("/login")

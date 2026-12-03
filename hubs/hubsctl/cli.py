@@ -100,7 +100,8 @@ def vpn_link(con, apply: bool) -> list[str]:
             ensure_network(cfg)
             # Lowest gw-priority: the hubs network must never become wg-easy's default route.
             run(["docker", "network", "connect", "--gw-priority", "-1", "--ip", cfg["vpn_gw_ip"], cfg["net_name"], vc])
-    dr = run(["docker", "exec", vc, "ip", "route", "show", "default"], check=False).stdout
+    dr = "\n".join(l for l in run(["docker", "exec", vc, "ip", "route"], check=False).stdout.splitlines()
+                   if l.startswith("default"))
     gw_net = str(__import__("ipaddress").ip_network(cfg["net_subnet"]).network_address).rsplit(".", 1)[0] + "."
     if gw_net in dr:
         problems.append(f"{vc} default route goes via the hubs network ({dr.strip()}); "

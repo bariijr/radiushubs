@@ -629,6 +629,7 @@ def render_compose(con) -> str:
         "    environment:",
         "      HUBS_VAR: /var/hubs",
         "      HUBS_COOKIE_SECURE: \"1\"",
+        *([f"    env_file: [{VAR}/admin.env]"] if (VAR / "admin.env").exists() else []),
         "    volumes:",
         f"      - {VAR}/control:/var/hubs/control",
     ]

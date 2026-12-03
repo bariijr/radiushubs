@@ -5,7 +5,7 @@ import re
 import sys
 import urllib.parse
 
-BASE, PU, PP, SU, SP, OUT = sys.argv[1:7]
+BASE, PU, PP, SU, SP, OUT, PSEC = sys.argv[1:8]
 host = urllib.parse.urlparse(BASE).netloc
 results = []
 
@@ -16,12 +16,13 @@ def check(name, cond):
 
 
 class Client:
-    def __init__(self):
+    def __init__(self, extra=None):
         self.cookie = None
+        self.extra = extra or {}
 
     def req(self, method, path, form=None, origin=True):
         c = http.client.HTTPConnection(host, timeout=10)
-        h = {"Host": host}
+        h = {"Host": host, **self.extra}
         if self.cookie:
             h["Cookie"] = self.cookie
         body = None
@@ -117,5 +118,27 @@ for _ in range(5):
     lk.login(SU, "wrong-password-xx")
 s, d, _ = lk.login(SU, SP)
 check("account locks after 5 failures (even with right password)", s == 401 and "locked" in d)
+
+# ---- Insider Apps single sign-on (portal gate headers)
+sso = Client({"X-Portal-User": "s2admin", "X-Portal-Secret": PSEC})
+s, d, r = sso.req("GET", "/site/site-2")
+check("portal SSO: valid secret signs in and returns to the page", s == 303 and sso.cookie and r.getheader("Location") == "/site/site-2")
+s, d, _ = sso.req("GET", "/")
+check("portal SSO: session keeps Hubs scope (site admin sees only site 2)", s == 200 and "Site 2" in d and "AM Electrical" not in d)
+forged = Client({"X-Portal-User": PU, "X-Portal-Secret": "wrong-secret"})
+s, d, r = forged.req("GET", "/")
+check("portal SSO: wrong secret ignored (login page)", s == 303 and r.getheader("Location") == "/login" and forged.cookie is None)
+nosec = Client({"X-Portal-User": PU})
+s, d, r = nosec.req("GET", "/")
+check("portal SSO: header without secret ignored", s == 303 and nosec.cookie is None)
+stranger = Client({"X-Portal-User": "not-a-hubs-admin", "X-Portal-Secret": PSEC})
+s, d, _ = stranger.req("GET", "/")
+check("portal SSO: portal user without Hubs admin account gets 403", s == 403 and stranger.cookie is None)
+sw = Client({"X-Portal-User": "s2admin", "X-Portal-Secret": PSEC})
+sw.req("GET", "/")
+sw.extra = {"X-Portal-User": PU, "X-Portal-Secret": PSEC}
+s, d, _ = sw.req("GET", "/")
+s, d, _ = sw.req("GET", "/")
+check("portal SSO: switching portal user replaces the Hubs session", "AM Electrical" in d)
 
 sys.exit(0 if all(results) else 1)

@@ -168,12 +168,14 @@ echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin 
 echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
 docker image inspect hubs-admin:1 >/dev/null 2>&1 || docker build -q -t hubs-admin:1 -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null
+PSEC=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 24)
+( umask 077; printf 'HUBS_PORTAL_SECRET=%s\n' "$PSEC" > "$HUBS_VAR/admin.env" )
 "$HUBS/hubs" up --with-admin >/dev/null 2>&1 || bad "admin up"
 docker compose -f "$HUBS_VAR/compose.yml" --project-directory "$HUBS_VAR" up -d --force-recreate admin >/dev/null 2>&1
 for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)" 2>/dev/null && break; sleep 1; done
 : > "$TD/webpw"; chmod 600 "$TD/webpw"
 docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
-  /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw
+  /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC"
 WR=$?; [ $WR = 0 ] && ok "web suite" || bad "web suite"
 WPW=$(cat "$TD/webpw"); rm -f "$TD/webpw"
 check "user created in web UI can log in via RADIUS" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap webuser "$WPW")")" = ACCEPT
@@ -182,7 +184,7 @@ check "admin UI not published on host" test -z "$(docker port hubstest_admin)"
 docker stop hubstest_admin >/dev/null
 check "RADIUS keeps working with the admin UI stopped" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P3")")" = ACCEPT
 docker start hubstest_admin >/dev/null
-check "admin logs contain no passwords" bash -c "! docker logs hubstest_admin 2>&1 | grep -qF -- '$WPW'"
+check "admin logs contain no passwords or portal secret" bash -c "! docker logs hubstest_admin 2>&1 | grep -qF -e '$WPW' -e '$PSEC'"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
