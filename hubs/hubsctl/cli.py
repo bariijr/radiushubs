@@ -98,7 +98,13 @@ def vpn_link(con, apply: bool) -> list[str]:
             if cfg["net_name"] in nets:
                 raise HubsError(f"{vc} is on {cfg['net_name']} with a different IP ({nets[cfg['net_name']]}); fix by hand")
             ensure_network(cfg)
-            run(["docker", "network", "connect", "--ip", cfg["vpn_gw_ip"], cfg["net_name"], vc])
+            # Lowest gw-priority: the hubs network must never become wg-easy's default route.
+            run(["docker", "network", "connect", "--gw-priority", "-1", "--ip", cfg["vpn_gw_ip"], cfg["net_name"], vc])
+    dr = run(["docker", "exec", vc, "ip", "route", "show", "default"], check=False).stdout
+    gw_net = str(__import__("ipaddress").ip_network(cfg["net_subnet"]).network_address).rsplit(".", 1)[0] + "."
+    if gw_net in dr:
+        problems.append(f"{vc} default route goes via the hubs network ({dr.strip()}); "
+                        f"reconnect with: docker network disconnect {cfg['net_name']} {vc} && ./hubs vpn-link apply")
     cmds, hooks = core.vpn_rules(con)
     if apply:
         for c in cmds:
@@ -506,7 +512,7 @@ def cmd_vpnlink(a):
     if a.action == "print":
         cmds, hooks = core.vpn_rules(con)
         out(f"# run inside the VPN container: docker exec {cfg['vpn_container']} <cmd>")
-        out(f"docker network connect --ip {cfg['vpn_gw_ip']} {cfg['net_name']} {cfg['vpn_container']}")
+        out(f"docker network connect --gw-priority -1 --ip {cfg['vpn_gw_ip']} {cfg['net_name']} {cfg['vpn_container']}")
         for c in cmds:
             out(" ".join(c))
         for h in hooks:

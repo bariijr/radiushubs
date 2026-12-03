@@ -242,7 +242,7 @@ Bandwidth sharing and policies stay on MikroTik: queues/PCQ based on measured ra
 
 **wg-easy in a container (this server, the supported mode).** No host IP aliases are needed and none are created. `./hubs vpn-link apply`:
 
-1. Attaches `wg-easy` to `hubs-radius` at `172.31.250.2`. This is a live network attach, with no restart.
+1. Attaches `wg-easy` to `hubs-radius` at `172.31.250.2` with `--gw-priority -1`. This is a live network attach, with no restart. Without the low priority, Docker can move wg-easy's default route onto the hubs network and break full-tunnel VPN clients; `./hubs status` checks for that.
 2. Adds the chains `HUBS-DNAT` (nat), `HUBS-IN` and `HUBS-OUT` (filter) inside wg-easy's network namespace.
 3. Adds a NAT exemption so wg-easy's `MASQUERADE` never applies to traffic into the hubs network.
 
@@ -256,7 +256,7 @@ Inside each RADIUS container, the entrypoint adds one route: `<NAS>/32 via 172.3
 ```yaml
     networks:
       wg-ui: {}
-      hubs-radius: {ipv4_address: 172.31.250.2}
+      hubs-radius: {ipv4_address: 172.31.250.2, gw_priority: -1}   # never the default route
 networks:
   hubs-radius: {external: true}
 ```
