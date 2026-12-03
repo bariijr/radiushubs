@@ -1,0 +1,16 @@
+{
+  "_comment": "Example only. Copy outside git (e.g. var/sites.json) and edit. Site 2/3 router IPs are placeholders: supply the real WireGuard peer IPs at setup. setup refuses unassigned or duplicate addresses.",
+  "settings": {
+    "mode": "wg-easy",
+    "vpn_container": "wg-easy",
+    "vpn_cidr": "10.8.0.0/24",
+    "net_subnet": "172.31.250.0/24",
+    "vpn_gw_ip": "172.31.250.2"
+  },
+  "sites": [
+    {"id": "am-electrical", "name": "AM Electrical", "nas_ip": "10.8.0.13", "radius_alias": "10.8.0.101",
+     "hotspot_profile": "hsprof1", "user_profile": "hubs-1dev", "wg_iface": "wireguard1", "admin_peers": ["10.8.0.4"]},
+    {"id": "site-2", "name": "Site 2", "nas_ip": "SITE2_ROUTER_WG_IP", "radius_alias": "10.8.0.102"},
+    {"id": "site-3", "name": "Site 3", "nas_ip": "SITE3_ROUTER_WG_IP", "radius_alias": "10.8.0.103"}
+  ]
+}

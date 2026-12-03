@@ -1,0 +1,698 @@
+"""Hubs core: state, validation, rendering. Python 3 stdlib only.
+
+State lives under HUBS_VAR (default: <hubs>/var), never in git:
+  control/hubs.db            sites, tenants, admins, sessions, audit, settings
+  sites/<id>/secret          RADIUS shared secret (0600)
+  sites/<id>/db/radius.db    FreeRADIUS SQLite: users, accounting, post-auth (0600)
+  sites/<id>/raddb/          rendered FreeRADIUS config (0700), raddb.lkg = last known good
+  sites/<id>/routeros/       rendered RouterOS script (contains the secret, 0600)
+  compose.yml                rendered Docker Compose project "hubs"
+"""
+from __future__ import annotations
+
+import contextlib
+import csv
+import fcntl
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import string
+import time
+from pathlib import Path
+
+HUBS_DIR = Path(__file__).resolve().parent.parent
+VAR = Path(os.environ.get("HUBS_VAR", HUBS_DIR / "var"))
+TEMPLATES = HUBS_DIR / "radius" / "templates"
+
+SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+ADMIN_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
+PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+PW_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o/1/l/i: easy to read out loud
+DEFAULT_GROUP = "hubs-default"
+
+DEFAULT_SETTINGS = {
+    "project": "hubs",              # compose project / container name prefix
+    "mode": "wg-easy",              # wg-easy | host
+    "vpn_container": "wg-easy",
+    "vpn_iface": "wg0",
+    "vpn_cidr": "10.8.0.0/24",
+    "net_name": "hubs-radius",
+    "net_subnet": "172.31.250.0/24",
+    "vpn_gw_ip": "172.31.250.2",
+    "radius_image": "hubs-radius:3.2.7-1",
+    "admin_image": "hubs-admin:1",
+    "admin_network": "web-proxy",
+    "interim_interval": "300",
+    "uid": str(os.getuid()),
+}
+
+
+class HubsError(Exception):
+    """Expected failure with an operator-facing message."""
+
+
+# --------------------------------------------------------------------------- utils
+
+def now() -> int:
+    return int(time.time())
+
+
+def write_private(path: Path, data: str, mode: int = 0o600) -> None:
+    """Atomic write with restrictive permissions (tmp + fsync + rename)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+@contextlib.contextmanager
+def config_lock():
+    """Serialise config rendering / applying between CLI invocations."""
+    private_dir(VAR)
+    with open(VAR / ".lock", "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HubsError("another hubs command is changing configuration; retry in a moment")
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def gen_secret() -> str:
+    # 32 chars, [A-Za-z0-9]: safe in clients.conf quotes and RouterOS strings.
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(32))
+
+
+def gen_password(n: int = 8) -> str:
+    return "".join(secrets.choice(PW_ALPHABET) for _ in range(n))
+
+
+def hash_admin_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt$16384$8$1${salt.hex()}${dk.hex()}"
+
+
+def verify_admin_password(pw: str, stored: str) -> bool:
+    try:
+        _, n, r, p, salt, dk = stored.split("$")
+        got = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p), dklen=len(dk) // 2)
+        return hmac.compare_digest(got.hex(), dk)
+    except Exception:
+        return False
+
+
+DUMMY_HASH = hash_admin_password(secrets.token_hex(8))  # equalise timing for unknown users
+
+
+# --------------------------------------------------------------------------- control DB
+
+CONTROL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tenants (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sites (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  name TEXT NOT NULL, nas_ip TEXT NOT NULL UNIQUE, radius_alias TEXT NOT NULL UNIQUE,
+  container_ip TEXT NOT NULL UNIQUE, hotspot_profile TEXT NOT NULL DEFAULT 'hsprof1',
+  user_profile TEXT NOT NULL DEFAULT 'hubs-1dev', wg_iface TEXT NOT NULL DEFAULT 'wireguard1',
+  admin_peers TEXT NOT NULL DEFAULT '', links TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS admins (
+  username TEXT PRIMARY KEY, pw_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('platform','site')),
+  sites TEXT NOT NULL DEFAULT '', disabled INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, csrf TEXT NOT NULL,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, actor TEXT NOT NULL,
+  site TEXT, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+"""
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=10000")
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+
+def control_path() -> Path:
+    return VAR / "control" / "hubs.db"
+
+
+def control(create: bool = False) -> sqlite3.Connection:
+    p = control_path()
+    if not p.exists():
+        if not create:
+            raise HubsError(f"no Hubs state at {VAR}; run `./hubs setup` first")
+        private_dir(p.parent)
+        os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o600))
+    con = _connect(p)
+    if create:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(CONTROL_SCHEMA)
+        for k, v in DEFAULT_SETTINGS.items():
+            con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+    return con
+
+
+@contextlib.contextmanager
+def tx(con: sqlite3.Connection):
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield con
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+def settings(con) -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    s.update({r["key"]: r["value"] for r in con.execute("SELECT key,value FROM settings")})
+    return s
+
+
+def audit(con, actor: str, action: str, site: str | None = None, detail: str = "") -> None:
+    """Admin-change record. Callers must never pass passwords, secrets or packet data."""
+    con.execute("INSERT INTO audit(ts,actor,site,action,detail) VALUES(?,?,?,?,?)",
+                (now(), actor, site, action, detail[:500]))
+
+
+def sites(con) -> list[sqlite3.Row]:
+    return list(con.execute("SELECT * FROM sites ORDER BY created_at, id"))
+
+
+def get_site(con, site_id: str) -> sqlite3.Row:
+    r = con.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone()
+    if not r:
+        raise HubsError(f"unknown site '{site_id}' (see `./hubs site list`)")
+    return r
+
+
+# --------------------------------------------------------------------------- site DB
+
+SITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS radcheck (id INTEGER PRIMARY KEY AUTOINCREMENT, username varchar(64) NOT NULL default '',
+  attribute varchar(64) NOT NULL default '', op char(2) NOT NULL DEFAULT '==', value varchar(253) NOT NULL default '');
+CREATE INDEX IF NOT EXISTS check_username ON radcheck(username);
+CREATE TABLE IF NOT EXISTS radreply (id INTEGER PRIMARY KEY AUTOINCREMENT, username varchar(64) NOT NULL default '',
+  attribute varchar(64) NOT NULL default '', op char(2) NOT NULL DEFAULT '=', value varchar(253) NOT NULL default '');
+CREATE INDEX IF NOT EXISTS reply_username ON radreply(username);
+CREATE TABLE IF NOT EXISTS radgroupcheck (id INTEGER PRIMARY KEY AUTOINCREMENT, groupname varchar(64) NOT NULL default '',
+  attribute varchar(64) NOT NULL default '', op char(2) NOT NULL DEFAULT '==', value varchar(253) NOT NULL default '');
+CREATE INDEX IF NOT EXISTS check_groupname ON radgroupcheck(groupname);
+CREATE TABLE IF NOT EXISTS radgroupreply (id INTEGER PRIMARY KEY AUTOINCREMENT, groupname varchar(64) NOT NULL default '',
+  attribute varchar(64) NOT NULL default '', op char(2) NOT NULL DEFAULT '=', value varchar(253) NOT NULL default '');
+CREATE INDEX IF NOT EXISTS reply_groupname ON radgroupreply(groupname);
+CREATE TABLE IF NOT EXISTS radusergroup (id INTEGER PRIMARY KEY AUTOINCREMENT, username varchar(64) NOT NULL default '',
+  groupname varchar(64) NOT NULL default '', priority int(11) NOT NULL default '1');
+CREATE INDEX IF NOT EXISTS usergroup_username ON radusergroup(username);
+CREATE TABLE IF NOT EXISTS radacct (radacctid INTEGER PRIMARY KEY AUTOINCREMENT, acctsessionid varchar(64) NOT NULL default '',
+  acctuniqueid varchar(32) NOT NULL default '', username varchar(64) NOT NULL default '', realm varchar(64) default '',
+  nasipaddress varchar(15) NOT NULL default '', nasportid varchar(32) default NULL, nasporttype varchar(32) default NULL,
+  acctstarttime datetime NULL default NULL, acctupdatetime datetime NULL default NULL, acctstoptime datetime NULL default NULL,
+  acctinterval int(12) default NULL, acctsessiontime int(12) default NULL, acctauthentic varchar(32) default NULL,
+  connectinfo_start varchar(128) default NULL, connectinfo_stop varchar(128) default NULL,
+  acctinputoctets bigint(20) default NULL, acctoutputoctets bigint(20) default NULL,
+  calledstationid varchar(50) NOT NULL default '', callingstationid varchar(50) NOT NULL default '',
+  acctterminatecause varchar(32) NOT NULL default '', servicetype varchar(32) default NULL,
+  framedprotocol varchar(32) default NULL, framedipaddress varchar(15) NOT NULL default '',
+  framedipv6address varchar(45) NOT NULL default '', framedipv6prefix varchar(45) NOT NULL default '',
+  framedinterfaceid varchar(44) NOT NULL default '', delegatedipv6prefix varchar(45) NOT NULL default '', class varchar(64) default NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS acctuniqueid ON radacct(acctuniqueid);
+CREATE INDEX IF NOT EXISTS acct_username ON radacct(username);
+CREATE INDEX IF NOT EXISTS acct_stop ON radacct(acctstoptime);
+CREATE TABLE IF NOT EXISTS radpostauth (id INTEGER PRIMARY KEY AUTOINCREMENT, username varchar(64) NOT NULL default '',
+  pass varchar(64) NOT NULL default '', reply varchar(32) NOT NULL default '', authdate timestamp NOT NULL, class varchar(64) default NULL);
+CREATE INDEX IF NOT EXISTS radpostauth_username ON radpostauth(username);
+CREATE TABLE IF NOT EXISTS nas (id INTEGER PRIMARY KEY AUTOINCREMENT, nasname varchar(128) NOT NULL, shortname varchar(32),
+  type varchar(30) DEFAULT 'other', ports int(5), secret varchar(60) DEFAULT 'secret' NOT NULL, server varchar(64),
+  community varchar(50), description varchar(200) DEFAULT 'RADIUS Client');
+CREATE TABLE IF NOT EXISTS nasreload (nasipaddress varchar(15) PRIMARY KEY, reloadtime datetime NOT NULL);
+CREATE TABLE IF NOT EXISTS hubs_users (username TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+"""
+
+
+def site_dir(site_id: str) -> Path:
+    return VAR / "sites" / site_id
+
+
+def site_db(site_id: str, create: bool = False) -> sqlite3.Connection:
+    d = site_dir(site_id) / "db"
+    p = d / "radius.db"
+    if not p.exists():
+        if not create:
+            raise HubsError(f"site '{site_id}' has no database; run `./hubs setup` or `./hubs site add`")
+        private_dir(d)
+        os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o600))
+    con = _connect(p)
+    if create:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SITE_SCHEMA)
+    return con
+
+
+def ensure_site_policy(site_id: str, user_profile: str, interim: int) -> None:
+    """Group policy: one concurrent session, MikroTik user profile, interim interval."""
+    con = site_db(site_id, create=True)
+    with tx(con):
+        con.execute("DELETE FROM radgroupcheck WHERE groupname=?", (DEFAULT_GROUP,))
+        con.execute("DELETE FROM radgroupreply WHERE groupname=?", (DEFAULT_GROUP,))
+        con.execute("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,?,?,?)",
+                    (DEFAULT_GROUP, "Simultaneous-Use", ":=", "1"))
+        con.execute("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,?,?,?)",
+                    (DEFAULT_GROUP, "Mikrotik-Group", ":=", user_profile))
+        con.execute("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,?,?,?)",
+                    (DEFAULT_GROUP, "Acct-Interim-Interval", ":=", str(interim)))
+    con.close()
+
+
+# --------------------------------------------------------------------------- users
+
+def validate_username(u: str) -> str:
+    if not USERNAME_RE.match(u or ""):
+        raise HubsError(f"invalid username {u!r}: use 1-64 of A-Z a-z 0-9 . _ @ -")
+    return u
+
+
+def validate_user_password(pw: str) -> str:
+    if not (6 <= len(pw) <= 64) or any(ord(c) < 33 or ord(c) > 126 for c in pw):
+        raise HubsError("password must be 6-64 printable ASCII characters without spaces")
+    return pw
+
+
+def _set_password(con, username: str, pw: str) -> None:
+    con.execute("DELETE FROM radcheck WHERE username=? AND attribute='Cleartext-Password'", (username,))
+    con.execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,?,?,?)",
+                (username, "Cleartext-Password", ":=", pw))
+
+
+def user_add(site_id: str, username: str, password: str | None = None, note: str = "") -> str:
+    validate_username(username)
+    pw = validate_user_password(password) if password else gen_password()
+    con = site_db(site_id)
+    with tx(con):
+        if con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"user '{username}' already exists at site '{site_id}'")
+        t = now()
+        con.execute("INSERT INTO hubs_users(username,note,status,created_at,updated_at) VALUES(?,?,?,?,?)",
+                    (username, note[:200], "active", t, t))
+        _set_password(con, username, pw)
+        con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)", (username, DEFAULT_GROUP))
+    con.close()
+    return pw
+
+
+def user_set_status(site_id: str, username: str, status: str) -> None:
+    con = site_db(site_id)
+    with tx(con):
+        if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"no user '{username}' at site '{site_id}'")
+        con.execute("UPDATE hubs_users SET status=?, updated_at=? WHERE username=?", (status, now(), username))
+        con.execute("DELETE FROM radcheck WHERE username=? AND attribute='Auth-Type'", (username,))
+        if status == "disabled":
+            con.execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,?,?,?)",
+                        (username, "Auth-Type", ":=", "Reject"))
+    con.close()
+
+
+def user_reset(site_id: str, username: str, password: str | None = None) -> str:
+    pw = validate_user_password(password) if password else gen_password()
+    con = site_db(site_id)
+    with tx(con):
+        if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"no user '{username}' at site '{site_id}'")
+        _set_password(con, username, pw)
+        con.execute("UPDATE hubs_users SET updated_at=? WHERE username=?", (now(), username))
+    con.close()
+    return pw
+
+
+def user_delete(site_id: str, username: str) -> None:
+    con = site_db(site_id)
+    with tx(con):
+        if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"no user '{username}' at site '{site_id}'")
+        for t in ("radcheck", "radreply", "radusergroup", "hubs_users"):
+            con.execute(f"DELETE FROM {t} WHERE username=?", (username,))
+    con.close()
+
+
+def user_list(site_id: str) -> list[dict]:
+    """Never returns password material."""
+    con = site_db(site_id)
+    rows = con.execute("""
+      SELECT u.username, u.note, u.status, u.created_at,
+        (SELECT MAX(authdate) FROM radpostauth p WHERE p.username=u.username AND p.reply='Access-Accept') AS last_ok,
+        (SELECT COUNT(*) FROM radacct a WHERE a.username=u.username AND a.acctstoptime IS NULL) AS online
+      FROM hubs_users u ORDER BY u.username""").fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def parse_import_csv(site_id: str, text: str) -> list[dict]:
+    """Validate every row before anything is written. Columns: username,password,note
+    (password optional: generated when blank). Raises HubsError listing all bad rows."""
+    rdr = csv.DictReader(io.StringIO(text))
+    if not rdr.fieldnames or "username" not in [f.strip().lower() for f in rdr.fieldnames]:
+        raise HubsError("CSV needs a header row with at least: username[,password][,note]")
+    con = site_db(site_id)
+    existing = {r[0].lower() for r in con.execute("SELECT username FROM hubs_users")}
+    con.close()
+    rows, errors, seen = [], [], set()
+    for i, raw in enumerate(rdr, start=2):
+        r = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items()}
+        u, pw, note = r.get("username", ""), r.get("password", ""), r.get("note", "")
+        try:
+            validate_username(u)
+            if pw:
+                validate_user_password(pw)
+        except HubsError as e:
+            errors.append(f"line {i}: {e}")
+            continue
+        if u.lower() in seen:
+            errors.append(f"line {i}: duplicate username {u!r} in file")
+        elif u.lower() in existing:
+            errors.append(f"line {i}: {u!r} already exists at site '{site_id}'")
+        seen.add(u.lower())
+        rows.append({"username": u, "password": pw, "note": note[:200]})
+    if errors:
+        raise HubsError("import rejected, nothing written:\n  " + "\n  ".join(errors[:50]))
+    if not rows:
+        raise HubsError("CSV has no data rows")
+    return rows
+
+
+def import_users(site_id: str, rows: list[dict]) -> list[tuple[str, str]]:
+    """All-or-nothing. Returns (username, generated_password) for rows without a password."""
+    generated = []
+    con = site_db(site_id)
+    with tx(con):
+        t = now()
+        for r in rows:
+            pw = r["password"] or gen_password()
+            if not r["password"]:
+                generated.append((r["username"], pw))
+            con.execute("INSERT INTO hubs_users(username,note,status,created_at,updated_at) VALUES(?,?,?,?,?)",
+                        (r["username"], r["note"], "active", t, t))
+            _set_password(con, r["username"], pw)
+            con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)",
+                        (r["username"], DEFAULT_GROUP))
+    con.close()
+    return generated
+
+
+def site_stats(site_id: str) -> dict:
+    try:
+        con = site_db(site_id)
+    except HubsError:
+        return {"users": 0, "online": 0, "last_auth": None, "last_auth_result": None, "last_acct": None}
+    r = con.execute("""SELECT
+        (SELECT COUNT(*) FROM hubs_users) users,
+        (SELECT COUNT(*) FROM radacct WHERE acctstoptime IS NULL) online,
+        (SELECT authdate FROM radpostauth ORDER BY id DESC LIMIT 1) last_auth,
+        (SELECT reply FROM radpostauth ORDER BY id DESC LIMIT 1) last_auth_result,
+        (SELECT MAX(acctupdatetime) FROM radacct) last_acct""").fetchone()
+    con.close()
+    d = dict(r)
+    if d["last_acct"] is not None:
+        with contextlib.suppress(Exception):
+            d["last_acct"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(d["last_acct"])))
+    return d
+
+
+def sessions(site_id: str, open_only: bool = True, limit: int = 50) -> list[dict]:
+    con = site_db(site_id)
+    q = ("SELECT username, acctsessionid, nasipaddress, callingstationid, framedipaddress, acctstarttime, "
+         "acctupdatetime, acctstoptime, acctsessiontime, acctinputoctets, acctoutputoctets, acctterminatecause FROM radacct ")
+    q += "WHERE acctstoptime IS NULL " if open_only else ""
+    rows = con.execute(q + "ORDER BY radacctid DESC LIMIT ?", (limit,)).fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+
+def close_stale(site_id: str, older_than_s: int) -> int:
+    """Close open sessions with no accounting update for older_than_s seconds (lost Stop)."""
+    con = site_db(site_id)
+    cutoff = now() - older_than_s
+    with tx(con):
+        cur = con.execute("UPDATE radacct SET acctstoptime=acctupdatetime, acctterminatecause='Hubs-Stale' "
+                          "WHERE acctstoptime IS NULL AND CAST(acctupdatetime AS INTEGER) < ?", (cutoff,))
+    con.close()
+    return cur.rowcount
+
+
+# --------------------------------------------------------------------------- validation of addresses
+
+def validate_site_fields(con, *, site_id: str, nas_ip: str, alias: str, cfg: dict,
+                         peers: set[str] | None, existing_id: str | None = None) -> None:
+    if not SITE_ID_RE.match(site_id):
+        raise HubsError(f"site id {site_id!r}: 3-32 chars, lowercase letters, digits, dashes")
+    vpn = ipaddress.ip_network(cfg["vpn_cidr"])
+    for label, val in (("NAS IP", nas_ip), ("RADIUS alias", alias)):
+        try:
+            ip = ipaddress.ip_address(val)
+        except ValueError:
+            raise HubsError(f"site {site_id}: {label} {val!r} is not an IPv4 address")
+        if ip.version != 4 or ip not in vpn or ip in (vpn.network_address, vpn.broadcast_address):
+            raise HubsError(f"site {site_id}: {label} {val} must be a host address inside {vpn}")
+    if nas_ip == alias:
+        raise HubsError(f"site {site_id}: NAS IP and RADIUS alias must differ (router peer != server alias)")
+    for s in sites(con):
+        if s["id"] == existing_id:
+            continue
+        for label, val in (("NAS IP", nas_ip), ("RADIUS alias", alias)):
+            if val in (s["nas_ip"], s["radius_alias"]):
+                raise HubsError(f"site {site_id}: {label} {val} already used by site '{s['id']}'")
+    if peers is not None:
+        gw = str(next(vpn.hosts()))
+        if alias in peers or alias == gw:
+            raise HubsError(f"site {site_id}: RADIUS alias {alias} collides with a WireGuard peer/server address")
+        if nas_ip not in peers:
+            raise HubsError(f"site {site_id}: NAS IP {nas_ip} is not assigned to any WireGuard peer "
+                            f"(create the router's peer first, or pass --skip-peer-check if the VPN is elsewhere)")
+
+
+def next_container_ip(con, cfg: dict) -> str:
+    net = ipaddress.ip_network(cfg["net_subnet"])
+    used = {s["container_ip"] for s in sites(con)} | {cfg["vpn_gw_ip"]}
+    for i, h in enumerate(net.hosts()):
+        if i < 10:
+            continue  # .1 = docker gateway, .2 = VPN container, keep low range free
+        if str(h) not in used:
+            return str(h)
+    raise HubsError("hubs network subnet is full")
+
+
+def site_add(con, *, site_id, name, nas_ip, alias, tenant=None, peers=None, actor="cli",
+             hotspot_profile="hsprof1", user_profile="hubs-1dev", wg_iface="wireguard1", admin_peers="") -> None:
+    cfg = settings(con)
+    if con.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
+        raise HubsError(f"site '{site_id}' already exists (repeat runs never overwrite; use `site set`)")
+    validate_site_fields(con, site_id=site_id, nas_ip=nas_ip, alias=alias, cfg=cfg, peers=peers)
+    for p in (hotspot_profile, user_profile):
+        if not PROFILE_RE.match(p):
+            raise HubsError(f"site {site_id}: invalid RouterOS profile name {p!r}")
+    for p in filter(None, admin_peers.split(",")):
+        ipaddress.ip_address(p)
+    tenant = tenant or site_id
+    with tx(con):
+        t = now()
+        con.execute("INSERT OR IGNORE INTO tenants(id,name,created_at) VALUES(?,?,?)", (tenant, name, t))
+        con.execute("""INSERT INTO sites(id,tenant_id,name,nas_ip,radius_alias,container_ip,hotspot_profile,
+                       user_profile,wg_iface,admin_peers,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (site_id, tenant, name, nas_ip, alias, next_container_ip(con, cfg), hotspot_profile,
+                     user_profile, wg_iface, admin_peers, t, t))
+        audit(con, actor, "site.add", site_id, f"nas={nas_ip} alias={alias}")
+    sec = site_dir(site_id) / "secret"
+    private_dir(site_dir(site_id))
+    if not sec.exists():
+        write_private(sec, gen_secret())
+    ensure_site_policy(site_id, user_profile, int(cfg["interim_interval"]))
+
+
+def read_secret(site_id: str) -> str:
+    p = site_dir(site_id) / "secret"
+    if not p.exists():
+        raise HubsError(f"site '{site_id}' secret missing at {p}; restore it from backup or run `site rotate-secret`")
+    return p.read_text().strip()
+
+
+# --------------------------------------------------------------------------- rendering
+
+def render_raddb(site: sqlite3.Row, dest: Path) -> None:
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(TEMPLATES, dest, ignore=shutil.ignore_patterns("*.tmpl"))
+    clients = (TEMPLATES / "clients.conf.tmpl").read_text()
+    clients = (clients.replace("__SITEVAR__", site["id"].replace("-", "_"))
+               .replace("__SITE__", site["id"]).replace("__NAS_IP__", site["nas_ip"])
+               .replace("__SECRET__", read_secret(site["id"])))
+    write_private(dest / "clients.conf", clients)
+    for root, dirs, files in os.walk(dest):
+        os.chmod(root, 0o700)
+        for f in files:
+            os.chmod(os.path.join(root, f), 0o600)
+
+
+def render_compose(con) -> str:
+    cfg = settings(con)
+    uid = cfg["uid"]
+    lines = [
+        "# Rendered by `./hubs render`. Do not edit: change state with the hubs CLI.",
+        f"name: {cfg['project']}",
+        "x-logging: &logging",
+        "  driver: json-file",
+        "  options: {max-size: \"10m\", max-file: \"3\"}",
+        "services:",
+    ]
+    for s in sites(con):
+        sid = s["id"]
+        lines += [
+            f"  radius-{sid}:",
+            f"    image: {cfg['radius_image']}",
+            f"    build: {{context: {HUBS_DIR / 'radius'}, args: {{HUBS_UID: \"{uid}\", HUBS_GID: \"{uid}\"}}}}",
+            f"    container_name: {cfg['project']}_radius_{sid.replace('-', '_')}",
+            "    restart: unless-stopped",
+            "    cap_drop: [ALL]",
+            "    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN]",
+            "    security_opt: [\"no-new-privileges:true\"]",
+            "    read_only: true",
+            "    tmpfs: [/tmp]",
+            "    mem_limit: 128m",
+            "    logging: *logging",
+            "    environment:",
+            f"      HUBS_SITE: {sid}",
+            f"      HUBS_NAS_IP: {s['nas_ip']}",
+            f"      HUBS_VPN_GW: {cfg['vpn_gw_ip'] if cfg['mode'] == 'wg-easy' else ''}",
+            f"      HUBS_UID: \"{uid}\"",
+            "    volumes:",
+            f"      - {VAR}/sites/{sid}/raddb:/etc/freeradius:ro",
+            f"      - {VAR}/sites/{sid}/db:/data",
+            "    networks:",
+            "      hubs-radius:",
+            f"        ipv4_address: {s['container_ip']}",
+        ]
+        if cfg["mode"] == "host":
+            lines += ["    ports:",
+                      f"      - \"{s['radius_alias']}:1812:1812/udp\"",
+                      f"      - \"{s['radius_alias']}:1813:1813/udp\""]
+    lines += [
+        "  admin:",
+        f"    image: {cfg['admin_image']}",
+        f"    build: {{context: {HUBS_DIR}, dockerfile: admin/Dockerfile}}",
+        f"    container_name: {cfg['project']}_admin",
+        "    restart: unless-stopped",
+        f"    user: \"{uid}:{uid}\"",
+        "    cap_drop: [ALL]",
+        "    security_opt: [\"no-new-privileges:true\"]",
+        "    read_only: true",
+        "    tmpfs: [/tmp]",
+        "    mem_limit: 96m",
+        "    logging: *logging",
+        "    environment:",
+        "      HUBS_VAR: /var/hubs",
+        "      HUBS_COOKIE_SECURE: \"1\"",
+        "    volumes:",
+        f"      - {VAR}/control:/var/hubs/control",
+    ]
+    for s in sites(con):
+        sid = s["id"]
+        lines += [f"      - {VAR}/sites/{sid}/db:/var/hubs/sites/{sid}/db",
+                  f"      - {VAR}/sites/{sid}/routeros:/var/hubs/sites/{sid}/routeros:ro"]
+    lines += [
+        "    networks: [admin-net]",
+        "networks:",
+        "  hubs-radius:",
+        "    external: true",
+        f"    name: {cfg['net_name']}",
+        "  admin-net:",
+        "    external: true",
+        f"    name: {cfg['admin_network']}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def vpn_rules(con) -> list[list[str]]:
+    """iptables commands for the VPN container's network namespace (wg-easy mode).
+
+    - DNAT alias -> site container only when the source is that site's NAS /32.
+    - Never masquerade traffic into the hubs network (keeps the NAS source IP).
+    - Forward into the hubs network only DNATed RADIUS from the right NAS; drop the rest,
+      including direct hits on container IPs from any peer.
+    - From the hubs network back to the VPN: replies only.
+    """
+    cfg = settings(con)
+    net, wg = cfg["net_subnet"], cfg["vpn_iface"]
+    cmds = [
+        ["iptables", "-t", "nat", "-N", "HUBS-DNAT"], ["iptables", "-t", "nat", "-F", "HUBS-DNAT"],
+        ["iptables", "-N", "HUBS-IN"], ["iptables", "-F", "HUBS-IN"],
+        ["iptables", "-N", "HUBS-OUT"], ["iptables", "-F", "HUBS-OUT"],
+    ]
+    for s in sites(con):
+        cmds.append(["iptables", "-t", "nat", "-A", "HUBS-DNAT", "-i", wg, "-s", f"{s['nas_ip']}/32",
+                     "-d", f"{s['radius_alias']}/32", "-p", "udp", "-m", "multiport", "--dports", "1812,1813",
+                     "-j", "DNAT", "--to-destination", s["container_ip"]])
+        cmds.append(["iptables", "-A", "HUBS-IN", "-i", wg, "-s", f"{s['nas_ip']}/32", "-d", f"{s['container_ip']}/32",
+                     "-p", "udp", "-m", "multiport", "--dports", "1812,1813",
+                     "-m", "conntrack", "--ctorigdst", f"{s['radius_alias']}/32", "-j", "ACCEPT"])
+    cmds += [
+        ["iptables", "-A", "HUBS-IN", "-j", "DROP"],
+        ["iptables", "-A", "HUBS-OUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        ["iptables", "-A", "HUBS-OUT", "-j", "DROP"],
+    ]
+    # Hooks (inserted at the top, idempotently, by the caller).
+    hooks = [
+        ["-t", "nat", "PREROUTING", "-j", "HUBS-DNAT"],
+        ["-t", "nat", "POSTROUTING", "-d", net, "-j", "ACCEPT"],
+        ["FORWARD", "-d", net, "-j", "HUBS-IN"],
+        ["FORWARD", "-s", net, "-j", "HUBS-OUT"],
+    ]
+    return cmds, hooks
+
+
+def prune(site_id: str, postauth_days: int, acct_days: int) -> tuple[int, int]:
+    """Retention: delete post-auth rows and CLOSED accounting rows older than N days."""
+    con = site_db(site_id)
+    with tx(con):
+        a = con.execute("DELETE FROM radpostauth WHERE authdate < datetime('now', ?)", (f"-{postauth_days} days",)).rowcount
+        b = con.execute("DELETE FROM radacct WHERE acctstoptime IS NOT NULL AND CAST(acctstoptime AS INTEGER) < ?",
+                        (now() - acct_days * 86400,)).rowcount
+    con.close()
+    return a, b

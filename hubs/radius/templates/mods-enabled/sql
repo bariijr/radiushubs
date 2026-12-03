@@ -1,0 +1,33 @@
+sql {
+	dialect = "sqlite"
+	driver = "rlm_sql_sqlite"
+	sqlite {
+		filename = "/data/radius.db"
+		busy_timeout = 5000
+	}
+	radius_db = "radius"
+	acct_table1 = "radacct"
+	acct_table2 = "radacct"
+	postauth_table = "radpostauth"
+	authcheck_table = "radcheck"
+	groupcheck_table = "radgroupcheck"
+	authreply_table = "radreply"
+	groupreply_table = "radgroupreply"
+	usergroup_table = "radusergroup"
+	delete_stale_sessions = yes
+	read_clients = no
+	client_table = "nas"
+	group_attribute = "SQL-Group"
+	pool {
+		start = 1
+		min = 1
+		max = 4
+		spare = 2
+		uses = 0
+		retry_delay = 10
+		lifetime = 0
+		idle_timeout = 60
+		max_retries = 5
+	}
+	$INCLUDE ${modconfdir}/sql/queries.conf
+}

@@ -1,0 +1,61 @@
+# Hubs per-site virtual server. One container = one site = one NAS client.
+server hubs {
+	listen {
+		type = auth
+		ipaddr = *
+		port = 1812
+		limit {
+			max_connections = 0
+			lifetime = 0
+			idle_timeout = 30
+		}
+	}
+	listen {
+		type = acct
+		ipaddr = *
+		port = 1813
+	}
+
+	authorize {
+		# Usernames: strict charset; anything else is rejected before SQL.
+		if (!&User-Name || &User-Name !~ /^[A-Za-z0-9._@-]{1,64}$/) {
+			reject
+		}
+		chap
+		sql
+		if (notfound) {
+			reject
+		}
+		pap
+	}
+
+	authenticate {
+		Auth-Type PAP {
+			pap
+		}
+		Auth-Type CHAP {
+			chap
+		}
+	}
+
+	preacct {
+		update request {
+			&Acct-Unique-Session-Id := "%{md5:%{User-Name},%{Acct-Session-Id},%{Packet-Src-IP-Address},%{NAS-Port-ID},%{NAS-Port}}"
+		}
+	}
+
+	accounting {
+		sql
+	}
+
+	session {
+		sql
+	}
+
+	post-auth {
+		sql
+		Post-Auth-Type REJECT {
+			sql
+		}
+	}
+}

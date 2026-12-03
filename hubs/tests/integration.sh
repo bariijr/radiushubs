@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Hubs end-to-end protocol test on Docker. Touches nothing outside its own
+# "hubstest" containers/networks; no ports are published. Usage:
+#   tests/integration.sh            run (keeps state in $HUBS_VAR for inspection)
+#   tests/integration.sh cleanup    remove test containers/networks
+# Topology (simulates production wg-easy):
+#   hubstest-tun 10.98.0.0/24 : "WireGuard" side. vpnsim .1, nas1 .13, nas2 .14, rogue .50
+#   hubstest-radius 172.31.251.0/24 : vpnsim .2, RADIUS containers .11+
+#   vpnsim applies exactly the rules `./hubs vpn-link apply` puts into wg-easy.
+set -uo pipefail
+HUBS="$(cd "$(dirname "$0")/.." && pwd)"
+export HUBS_VAR="${HUBS_VAR:-/tmp/hubs-integration/var}"
+CFG="$(dirname "$HUBS_VAR")/sites.json"
+IMG=hubs-radius:3.2.7-1
+PASS=0; FAIL=0
+ok()   { echo "PASS  $*"; PASS=$((PASS+1)); }
+bad()  { echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+check(){ local name="$1"; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
+
+cleanup() {
+  docker rm -f hubstest_vpnsim hubstest_nas1 hubstest_nas2 hubstest_rogue >/dev/null 2>&1
+  [ -f "$HUBS_VAR/compose.yml" ] && docker compose -f "$HUBS_VAR/compose.yml" --project-directory "$HUBS_VAR" down >/dev/null 2>&1
+  docker network rm hubstest-tun hubstest-radius hubstest-admin >/dev/null 2>&1
+  true
+}
+if [ "${1:-}" = cleanup ]; then cleanup; echo cleaned; exit 0; fi
+
+mkdir -p "$(dirname "$HUBS_VAR")"
+cat > "$CFG" <<'EOF'
+{"settings":{"project":"hubstest","vpn_container":"hubstest_vpnsim","vpn_cidr":"10.98.0.0/24","net_name":"hubstest-radius",
+  "net_subnet":"172.31.251.0/24","vpn_gw_ip":"172.31.251.2","vpn_iface":"eth0","admin_network":"hubstest-admin"},
+ "sites":[{"id":"am-electrical","name":"AM Electrical (test)","nas_ip":"10.98.0.13","radius_alias":"10.98.0.101","admin_peers":["10.98.0.4"]},
+          {"id":"site-2","name":"Site 2 (test)","nas_ip":"10.98.0.14","radius_alias":"10.98.0.102"}]}
+EOF
+
+echo "== setup (twice: must be idempotent)"
+"$HUBS/hubs" setup --config "$CFG" --skip-peer-check || { echo "setup failed"; exit 1; }
+S1=$(sha256sum "$HUBS_VAR/sites/am-electrical/secret" | cut -c1-16)
+"$HUBS/hubs" setup --config "$CFG" --skip-peer-check >/dev/null || bad "second setup run"
+check "setup re-run keeps secret" test "$S1" = "$(sha256sum "$HUBS_VAR/sites/am-electrical/secret" | cut -c1-16)"
+check "secret file is 0600" test "$(stat -c %a "$HUBS_VAR/sites/am-electrical/secret")" = 600
+check "site DB is 0600" test "$(stat -c %a "$HUBS_VAR/sites/am-electrical/db/radius.db")" = 600
+
+echo "== conflicting setup input is refused"
+sed 's/"10.98.0.102"/"10.98.0.101"/' "$CFG" > "$CFG.dup"
+check "duplicate alias / changed site rejected" bash -c "! '$HUBS/hubs' setup --config '$CFG.dup' --skip-peer-check >/dev/null 2>&1"
+
+echo "== test network and simulated VPN"
+docker network inspect hubstest-tun >/dev/null 2>&1 || docker network create --subnet 10.98.0.0/24 --gateway 10.98.0.254 hubstest-tun >/dev/null
+docker network inspect hubstest-admin >/dev/null 2>&1 || docker network create hubstest-admin >/dev/null
+docker rm -f hubstest_vpnsim >/dev/null 2>&1
+docker run -d --name hubstest_vpnsim --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --sysctl net.ipv4.ip_forward=1 \
+  --network hubstest-tun --ip 10.98.0.1 alpine:3.20 sh -c 'apk add -q --no-cache iptables >/dev/null && touch /ready && sleep infinity' >/dev/null
+for i in $(seq 30); do docker exec hubstest_vpnsim test -f /ready 2>/dev/null && break; sleep 1; done
+for n in nas1:10.98.0.13 nas2:10.98.0.14 rogue:10.98.0.50; do
+  name=${n%%:*}; ip=${n#*:}
+  docker rm -f hubstest_$name >/dev/null 2>&1
+  docker run -d --name hubstest_$name --cap-drop ALL --cap-add NET_ADMIN --network hubstest-tun --ip "$ip" \
+    -v "$HUBS_VAR/sites:/secrets:ro" --entrypoint sh $IMG -c 'sleep infinity' >/dev/null
+  for r in 10.98.0.101 10.98.0.102 172.31.251.0/24; do docker exec hubstest_$name ip route add $r via 10.98.0.1; done
+done
+
+echo "== start RADIUS containers and the VPN link"
+"$HUBS/hubs" up >/dev/null || bad "hubs up"
+"$HUBS/hubs" vpn-link apply || bad "vpn-link apply"
+check "vpn-link check clean" "$HUBS/hubs" vpn-link check --quiet
+sleep 2
+
+echo "== users (same username at both sites, different passwords)"
+for u in pilot1 pilot2 guest-a guest-b; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
+"$HUBS/hubs" user delete site-2 pilot1 >/dev/null 2>&1
+"$HUBS/hubs" sessions am-electrical --close-stale 0 >/dev/null
+P1=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x1
+P2=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x2
+echo "$P1" | "$HUBS/hubs" user add am-electrical pilot1 --password-stdin --note "fictional pilot" >/dev/null
+echo "$P2" | "$HUBS/hubs" user add site-2 pilot1 --password-stdin >/dev/null
+"$HUBS/hubs" user add am-electrical pilot2 --password-file "$(dirname "$HUBS_VAR")/pilot2.pw" >/dev/null
+check "user list hides passwords" bash -c "! '$HUBS/hubs' user list am-electrical | grep -q -- '$P1'"
+
+# rad <container> <alias:port> <site-secret> <auth|acct> <attrs...>  -> prints reply code or TIMEOUT
+rad() {
+  local c=$1 dst=$2 site=$3 kind=$4; shift 4
+  local o; o=$(printf '%s\n' "$*" | docker exec -u 1000 -i hubstest_$c radclient -r 1 -t 4 -S "/secrets/$site/secret" "$dst" "$kind" 2>&1)
+  case "$o" in *"Received Access-Accept"*) echo ACCEPT;; *"Received Access-Reject"*) echo REJECT;;
+    *"Received Accounting-Response"*) echo ACCT_OK;; *Received*) echo "OTHER:$o";; *) echo TIMEOUT;; esac
+}
+MA='Message-Authenticator = 0x00'
+pap(){ echo "User-Name = \"$1\", User-Password = \"$2\", $MA"; }
+chap(){ echo "User-Name = \"$1\", CHAP-Password = \"$2\", $MA"; }
+
+echo "== authentication"
+check "PAP accept (site 1)"            test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = ACCEPT
+check "HTTP-CHAP accept (site 1)"      test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(chap pilot1 "$P1")")" = ACCEPT
+check "wrong password rejected"        test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 wrong-pass)")" = REJECT
+check "wrong CHAP password rejected"   test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(chap pilot1 wrong-pass)")" = REJECT
+check "unknown user rejected"          test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap nobody "$P1")")" = REJECT
+check "same username, site 2 own password accepted" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P2")")" = ACCEPT
+check "site 1 password rejected at site 2" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P1")")" = REJECT
+# radclient always adds Message-Authenticator, so send a raw Access-Request without it.
+noma() { docker exec -u 1000 hubstest_nas1 perl -MIO::Socket::INET -e '
+  my $s=IO::Socket::INET->new(PeerAddr=>"10.98.0.101",PeerPort=>1812,Proto=>"udp") or die;
+  my $a=join("",map{chr int rand 256}1..16); my $u="pilot1"; my $p=join("",map{chr int rand 256}1..16);
+  my $t=pack("CC",1,2+length $u).$u.pack("CC",2,18).$p; $s->send(pack("CCn",1,77,20+length $t).$a.$t);
+  my $r=""; vec($r,fileno($s),1)=1; print select($r,undef,undef,3) ? "REPLY" : "TIMEOUT";'; }
+check "no Message-Authenticator: dropped" test "$(noma)" = TIMEOUT
+REPLY=$(printf '%s\n' "$(pap pilot1 "$P1")" | docker exec -u 1000 -i hubstest_nas1 radclient -x -r 1 -t 2 -S /secrets/am-electrical/secret 10.98.0.101:1812 auth 2>&1 | grep -E 'Mikrotik-Group|Acct-Interim' | tr -s ' ')
+check "reply maps to MikroTik profile hubs-1dev" grep -q 'Mikrotik-Group = "hubs-1dev"' <<<"$REPLY"
+
+echo "== tenant isolation"
+check "site 2 router -> site 1 alias: no answer"  test "$(rad nas2 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = TIMEOUT
+check "site 2 router w/ own secret -> site 1: no answer" test "$(rad nas2 10.98.0.101:1812 site-2 auth "$(pap pilot1 "$P2")")" = TIMEOUT
+check "rogue peer -> site 1 alias: no answer"     test "$(rad rogue 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = TIMEOUT
+check "rogue peer -> container IP directly: no answer" test "$(rad rogue 172.31.251.11:1812 am-electrical auth "$(pap pilot1 "$P1")")" = TIMEOUT
+check "site 1 router -> site 2 alias: no answer"  test "$(rad nas1 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P2")")" = TIMEOUT
+check "wrong shared secret: dropped"  test "$(rad nas1 10.98.0.101:1812 site-2 auth "$(pap pilot1 "$P1")")" = TIMEOUT
+
+echo "== accounting + one session per account"
+SID=t$(date +%s)
+acct(){ echo "Acct-Status-Type = $1, User-Name = \"pilot1\", Acct-Session-Id = \"$SID\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"AA:BB:CC:00:00:01\", Framed-IP-Address = 192.168.88.50, Acct-Session-Time = $2, Acct-Input-Octets = $3, Acct-Output-Octets = $4, $MA"; }
+check "Accounting Start acknowledged"   test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(acct Start 0 0 0)")" = ACCT_OK
+check "second device refused while session open" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = REJECT
+check "Interim-Update acknowledged"     test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(acct Interim-Update 300 1000 5000)")" = ACCT_OK
+check "Accounting Stop acknowledged"    test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(acct Stop 600 2000 9000)")" = ACCT_OK
+ROW=$(sqlite3 "$HUBS_VAR/sites/am-electrical/db/radius.db" "SELECT nasipaddress||'|'||acctsessiontime||'|'||acctoutputoctets||'|'||(acctstoptime IS NOT NULL) FROM radacct WHERE acctsessionid='$SID'" 2>/dev/null \
+  || python3 -c "import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute(\"SELECT nasipaddress||'|'||acctsessiontime||'|'||acctoutputoctets||'|'||(acctstoptime IS NOT NULL) FROM radacct WHERE acctsessionid=?\",(sys.argv[2],)).fetchone();print(r[0] if r else '')" "$HUBS_VAR/sites/am-electrical/db/radius.db" "$SID")
+check "accounting persisted with real NAS source IP (got $ROW)" test "$ROW" = "10.98.0.13|600|9000|1"
+OTHER=$(python3 -c "import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM radacct WHERE acctsessionid=?',(sys.argv[2],)).fetchone()[0])" "$HUBS_VAR/sites/site-2/db/radius.db" "$SID")
+check "accounting not visible in site 2 DB" test "$OTHER" = 0
+check "login accepted again after Stop" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = ACCEPT
+
+echo "== disable / reset"
+"$HUBS/hubs" user disable am-electrical pilot1 >/dev/null
+check "disabled user rejected" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = REJECT
+"$HUBS/hubs" user enable am-electrical pilot1 >/dev/null
+P3=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x3
+echo "$P3" | "$HUBS/hubs" user reset am-electrical pilot1 --password-stdin >/dev/null
+check "old password rejected after reset" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P1")")" = REJECT
+check "new password accepted after reset" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P3")")" = ACCEPT
+
+echo "== CSV import"
+printf 'username,password,note\nguest-a,abc12345,test\nguest-a,abc12345,dup\nbad user,x,\n' > "$(dirname "$HUBS_VAR")/bad.csv"
+check "bad CSV rejected, nothing written" bash -c "! '$HUBS/hubs' import am-electrical '$(dirname "$HUBS_VAR")/bad.csv' >/dev/null 2>&1 && ! '$HUBS/hubs' user list am-electrical | grep -q guest-a"
+printf 'username,password,note\nguest-a,abc12345,test\nguest-b,,generated\n' > "$(dirname "$HUBS_VAR")/good.csv"
+check "dry run writes nothing" bash -c "'$HUBS/hubs' import am-electrical '$(dirname "$HUBS_VAR")/good.csv' --dry-run >/dev/null && ! '$HUBS/hubs' user list am-electrical | grep -q guest-a"
+check "import with generated passwords" "$HUBS/hubs" import am-electrical "$(dirname "$HUBS_VAR")/good.csv" --passwords-out "$(dirname "$HUBS_VAR")/gen.csv"
+check "imported user can log in" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap guest-a abc12345)")" = ACCEPT
+
+echo "== secrets stay out of logs"
+LOGS=$(docker logs hubstest_radius_am_electrical 2>&1; docker logs hubstest_radius_site_2 2>&1)
+SEC1=$(cat "$HUBS_VAR/sites/am-electrical/secret"); SEC2=$(cat "$HUBS_VAR/sites/site-2/secret")
+leak=0; for s in "$P1" "$P2" "$P3" abc12345 "$SEC1" "$SEC2"; do grep -qF -- "$s" <<<"$LOGS" && leak=1; done
+check "no passwords or secrets in RADIUS logs" test $leak = 0
+check "post-auth table stores no passwords" test "$(python3 -c "import sqlite3,sys;print(sqlite3.connect(sys.argv[1]).execute(\"SELECT COUNT(*) FROM radpostauth WHERE pass<>''\").fetchone()[0])" "$HUBS_VAR/sites/am-electrical/db/radius.db")" = 0
+check "audit log has no passwords" bash -c "! '$HUBS/hubs' audit --limit 200 | grep -qF -- '$P1'"
+check "no host listener on 1812/1813" bash -c "! ss -Huln | grep -qE ':181[23] '"
+
+echo "== reload safety"
+"$HUBS/hubs" apply >/dev/null && ok "apply with no change is a no-op" || bad "apply no-op"
+
+echo "== admin web UI"
+TD="$(dirname "$HUBS_VAR")"
+PAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
+SAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
+python3 - "$HUBS_VAR" <<'PY'
+import sqlite3,sys; c=sqlite3.connect(sys.argv[1]+"/control/hubs.db"); c.execute("DELETE FROM admins WHERE username IN ('hubsplat','s2admin')"); c.commit()
+PY
+echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin >/dev/null
+echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
+"$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
+docker image inspect hubs-admin:1 >/dev/null 2>&1 || docker build -q -t hubs-admin:1 -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null
+"$HUBS/hubs" up --with-admin >/dev/null 2>&1 || bad "admin up"
+docker compose -f "$HUBS_VAR/compose.yml" --project-directory "$HUBS_VAR" up -d --force-recreate admin >/dev/null 2>&1
+for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)" 2>/dev/null && break; sleep 1; done
+: > "$TD/webpw"; chmod 600 "$TD/webpw"
+docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
+  /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw
+WR=$?; [ $WR = 0 ] && ok "web suite" || bad "web suite"
+WPW=$(cat "$TD/webpw"); rm -f "$TD/webpw"
+check "user created in web UI can log in via RADIUS" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap webuser "$WPW")")" = ACCEPT
+check "admin container has no docker.sock / secrets" bash -c "! docker exec hubstest_admin sh -c 'ls /var/run/docker.sock /var/hubs/sites/*/secret' >/dev/null 2>&1"
+check "admin UI not published on host" test -z "$(docker port hubstest_admin)"
+docker stop hubstest_admin >/dev/null
+check "RADIUS keeps working with the admin UI stopped" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 "$P3")")" = ACCEPT
+docker start hubstest_admin >/dev/null
+check "admin logs contain no passwords" bash -c "! docker logs hubstest_admin 2>&1 | grep -qF -- '$WPW'"
+
+echo
+echo "RESULT: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

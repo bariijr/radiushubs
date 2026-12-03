@@ -1,0 +1,10 @@
+# Hubs site __SITE__: exactly one RADIUS client, the site's NAS /32.
+client nas___SITEVAR__ {
+	ipaddr = __NAS_IP__/32
+	proto = udp
+	secret = "__SECRET__"
+	shortname = __SITE__
+	nas_type = other
+	require_message_authenticator = yes
+	limit_proxy_state = yes
+}

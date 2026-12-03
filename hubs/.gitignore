@@ -1,0 +1,12 @@
+# runtime state: secrets, user DBs (readable passwords), rendered config, backups, exports
+var/
+*.rsc
+*.csv
+!sample/*.example.csv
+*.tar
+*.tar.age
+*.gpg
+.env
+.env.*
+!.env.example
+__pycache__/

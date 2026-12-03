@@ -1,0 +1,4 @@
+# never commit legacy archives or their extracted contents (they contain credentials)
+*.zip
+legacy/
+hubs/var/

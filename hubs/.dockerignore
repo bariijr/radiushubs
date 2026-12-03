@@ -1,0 +1,7 @@
+var/
+tests/
+sample/
+*.md
+.env
+.env.*
+**/__pycache__
