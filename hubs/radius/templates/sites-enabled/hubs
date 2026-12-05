@@ -18,8 +18,15 @@ server hubs {
 
 	authorize {
 		# Usernames: strict charset; anything else is rejected before SQL.
-		if (!&User-Name || &User-Name !~ /^[A-Za-z0-9._@-]{1,64}$/) {
+		if (!&User-Name || &User-Name !~ /^[A-Za-z0-9._@:-]{1,64}$/) {
 			reject
+		}
+		# Device accounts (MAC sign-in): only valid from the device with that MAC.
+		# Stops someone typing a staff device's MAC into the login page on a phone.
+		if (&User-Name =~ /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) {
+			if (!&Calling-Station-Id || "%{toupper:%{Calling-Station-Id}}" != "%{User-Name}") {
+				reject
+			}
 		}
 		chap
 		sql

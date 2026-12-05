@@ -68,7 +68,7 @@ check "vpn-link check clean" "$HUBS/hubs" vpn-link check --quiet
 sleep 2
 
 echo "== users (same username at both sites, different passwords)"
-for u in pilot1 pilot2 guest-a guest-b; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
+for u in pilot1 pilot2 guest-a guest-b 02:AA:BB:CC:DD:01 02:AA:BB:CC:DD:03; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
 "$HUBS/hubs" user delete site-2 pilot1 >/dev/null 2>&1
 "$HUBS/hubs" sessions am-electrical --close-stale 0 >/dev/null
 P1=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x1
@@ -76,6 +76,7 @@ P2=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x2
 echo "$P1" | "$HUBS/hubs" user add am-electrical pilot1 --password-stdin --note "fictional pilot" >/dev/null
 echo "$P2" | "$HUBS/hubs" user add site-2 pilot1 --password-stdin >/dev/null
 "$HUBS/hubs" user add am-electrical pilot2 --password-file "$(dirname "$HUBS_VAR")/pilot2.pw" >/dev/null
+"$HUBS/hubs" user add am-electrical 02-aa-bb-cc-dd-01 --note "fictional office printer" </dev/null >/dev/null
 check "user list hides passwords" bash -c "! '$HUBS/hubs' user list am-electrical | grep -q -- '$P1'"
 
 # rad <container> <alias:port> <site-secret> <auth|acct> <attrs...>  -> prints reply code or TIMEOUT
@@ -95,6 +96,12 @@ check "HTTP-CHAP accept (site 1)"      test "$(rad nas1 10.98.0.101:1812 am-elec
 check "wrong password rejected"        test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pilot1 wrong-pass)")" = REJECT
 check "wrong CHAP password rejected"   test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(chap pilot1 wrong-pass)")" = REJECT
 check "unknown user rejected"          test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap nobody "$P1")")" = REJECT
+DEV=02:AA:BB:CC:DD:01
+devreq(){ echo "User-Name = \"$1\", User-Password = \"$1\", Calling-Station-Id = \"$2\", $MA"; }
+check "device (MAC) sign-in accepted from its own MAC"   test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq $DEV $DEV)")" = ACCEPT
+check "device MAC typed from another device rejected"    test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq $DEV 02:AA:BB:CC:DD:99)")" = REJECT
+check "device MAC without Calling-Station-Id rejected"   test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap $DEV $DEV)")" = REJECT
+check "unknown MAC rejected (falls through to login page)" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq 02:AA:BB:CC:DD:77 02:AA:BB:CC:DD:77)")" = REJECT
 check "same username, site 2 own password accepted" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P2")")" = ACCEPT
 check "site 1 password rejected at site 2" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P1")")" = REJECT
 # radclient always adds Message-Authenticator, so send a raw Access-Request without it.
@@ -145,6 +152,13 @@ printf 'username,password,note\nguest-a,abc12345,test\nguest-b,,generated\n' > "
 check "dry run writes nothing" bash -c "'$HUBS/hubs' import am-electrical '$(dirname "$HUBS_VAR")/good.csv' --dry-run >/dev/null && ! '$HUBS/hubs' user list am-electrical | grep -q guest-a"
 check "import with generated passwords" "$HUBS/hubs" import am-electrical "$(dirname "$HUBS_VAR")/good.csv" --passwords-out "$(dirname "$HUBS_VAR")/gen.csv"
 check "imported user can log in" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap guest-a abc12345)")" = ACCEPT
+printf 'mac,note\n02-aa-bb-cc-dd-03,fictional camera\nnot-a-mac,x\n' > "$(dirname "$HUBS_VAR")/badmac.csv"
+check "device CSV with a non-MAC row rejected" bash -c "! '$HUBS/hubs' import am-electrical '$(dirname "$HUBS_VAR")/badmac.csv' >/dev/null 2>&1"
+printf 'mac,note\n02-aa-bb-cc-dd-03,fictional camera\n' > "$(dirname "$HUBS_VAR")/mac.csv"
+check "device CSV (mac,note) imported" "$HUBS/hubs" import am-electrical "$(dirname "$HUBS_VAR")/mac.csv"
+check "imported device signs in by MAC" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq 02:AA:BB:CC:DD:03 02:aa:bb:cc:dd:03)")" = ACCEPT
+"$HUBS/hubs" user disable am-electrical 02:aa:bb:cc:dd:03 >/dev/null
+check "disabled device refused" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq 02:AA:BB:CC:DD:03 02:AA:BB:CC:DD:03)")" = REJECT
 
 echo "== secrets stay out of logs"
 LOGS=$(docker logs hubstest_radius_am_electrical 2>&1; docker logs hubstest_radius_site_2 2>&1)
@@ -173,6 +187,7 @@ echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin 
 echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
 "$HUBS/hubs" user delete site-2 npmuser >/dev/null 2>&1
+"$HUBS/hubs" user delete site-2 02:AA:BB:CC:DD:02 >/dev/null 2>&1
 docker image inspect hubs-admin:1 >/dev/null 2>&1 || docker build -q -t hubs-admin:1 -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null
 PSEC=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 24)
 ( umask 077; printf 'HUBS_PORTAL_SECRET=%s\n' "$PSEC" > "$HUBS_VAR/admin.env" )

@@ -363,6 +363,8 @@ def cmd_user(a):
             out(f"{r['username']:<24} {r['status']:<9} {r['online']:<6} {str(r['last_ok'] or '-'):<20} {r['note']}")
         out(f"{len(rows)} user(s) at {a.site}. Passwords are never listed.")
         return
+    if a.username:
+        a.username = core.canonical_username(a.username)
     if a.action in ("add", "reset"):
         pw = None
         if a.password_stdin:

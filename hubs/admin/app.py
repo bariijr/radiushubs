@@ -395,10 +395,12 @@ class App(BaseHTTPRequestHandler):
             un = e(u["username"])
             q = urllib.parse.quote(u["username"], safe="")
             toggle = ("disable", "Disable") if u["status"] == "active" else ("enable", "Enable")
-            rows.append(f"""<tr><td>{un}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
+            dev = core.is_device(u["username"])
+            reset = ("" if dev else f'<form method="post" action="/site/{sid}/user/{q}/reset"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Reset password</button></form>')
+            rows.append(f"""<tr><td>{un}{' <span class="tag">device</span>' if dev else ''}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
 <td>{'yes' if u['online'] else '-'}</td><td>{e(u['last_ok'] or '-')}</td><td>{e(u['note'])}</td><td>
 <form method="post" action="/site/{sid}/user/{q}/{toggle[0]}"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">{toggle[1]}</button></form>
-<form method="post" action="/site/{sid}/user/{q}/reset"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Reset password</button></form>
+{reset}
 </td></tr>""")
         rsc = (f'<a class="btn alt" href="/site/{sid}/routeros.rsc">Download RouterOS script</a>'
                if sess["role"] == "platform" else "")
@@ -406,9 +408,14 @@ class App(BaseHTTPRequestHandler):
 <p class="muted">Router {e(site['nas_ip'])} → RADIUS {e(site['radius_alias'])} · one device per account ·
 <a class="btn alt" href="/site/{sid}/import">Bulk import (CSV)</a> {rsc}</p>
 <div class="card" style="margin-bottom:16px"><form method="post" action="/site/{sid}/user/add">
-<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._@-]{{1,64}}">
+<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._@:-]{{1,64}}">
 <input name="note" placeholder="note (optional, no personal data needed)"> <button>Add user</button>
-<span class="muted">A password is generated and shown once.</span></form></div>
+<span class="muted">A password is generated and shown once.</span></form>
+<form method="post" action="/site/{sid}/user/add" style="margin-top:10px">
+<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="MAC, e.g. AA:BB:CC:11:22:33" required
+ pattern="[0-9A-Fa-f]{{2}}([:-][0-9A-Fa-f]{{2}}){{5}}|[0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}">
+<input name="note" placeholder="device name, e.g. office-printer"> <button>Add device</button>
+<span class="muted">Staff device: gets internet automatically, no login page (needs MAC login on the router). Turn off "private Wi-Fi address" on phones.</span></form></div>
 <table><tr><th>User</th><th>Status</th><th>Online</th><th>Last login</th><th>Note</th><th></th></tr>{''.join(rows) or '<tr><td colspan=6>No users yet.</td></tr>'}</table>"""
         self.page(site["name"], body, sess)
 
@@ -418,13 +425,15 @@ class App(BaseHTTPRequestHandler):
         actor = f"web:{sess['user']}"
         try:
             if parts == ["user", "add"]:
-                u = f.get("username", "").strip()
+                u = core.canonical_username(f.get("username", ""))
                 pw = core.user_add(sid, u, None, f.get("note", "").strip())
                 with core.tx(con):
-                    core.audit(con, actor, "user.add", sid, f"user={u}")
+                    core.audit(con, actor, "device.add" if core.is_device(u) else "user.add", sid, f"user={u}")
+                if core.is_device(u):
+                    return self.site_page(sess, site, f'<div class="flash ok">Device <b>{e(u)}</b> added. It signs in automatically by MAC.</div>')
                 return self.site_page(sess, site, self.pw_flash(u, pw, "created"))
             if len(parts) == 3 and parts[0] == "user":
-                u = urllib.parse.unquote(parts[1])
+                u = core.canonical_username(urllib.parse.unquote(parts[1]))
                 core.validate_username(u)
                 act = parts[2]
                 if act in ("disable", "enable"):
@@ -432,7 +441,7 @@ class App(BaseHTTPRequestHandler):
                     with core.tx(con):
                         core.audit(con, actor, f"user.{act}", sid, f"user={u}")
                     return self.redirect(f"/site/{urllib.parse.quote(sid)}")
-                if act == "reset":
+                if act == "reset" and not core.is_device(u):
                     pw = core.user_reset(sid, u)
                     with core.tx(con):
                         core.audit(con, actor, "user.reset", sid, f"user={u}")
@@ -507,7 +516,7 @@ the router script is then available on the site page.</p></form></div>"""
  placeholder="username,password,note&#10;alice,,Room 12&#10;bob,Sunrise2026,Reception">{e(csv_text)}</textarea></p>
 <p><button>Check file</button> <a class="btn alt" href="/site/{sid}">Back</a></p></form>"""
         body = f"""{flash}<h1>Bulk import · {e(site['name'])}</h1><div class="card">
-<p class="muted">Columns: <code>username,password,note</code> with a header row. Leave password empty to generate one.
+<p class="muted">Columns: <code>username,password,note</code> with a header row. Leave password empty to generate one. For staff devices use <code>mac,note</code> (MAC sign-in, no password).
 Usernames: letters, digits, . _ @ - (no spaces). Passwords: 6-64 characters, no spaces. Nothing is imported until you
 confirm, and nothing at all if any row is wrong. Generated passwords are shown once.</p>{form}</div>"""
         self.page("Bulk import", body, sess)

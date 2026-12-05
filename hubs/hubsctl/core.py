@@ -32,7 +32,13 @@ VAR = Path(os.environ.get("HUBS_VAR", HUBS_DIR / "var"))
 TEMPLATES = HUBS_DIR / "radius" / "templates"
 
 SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$")
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._@:-]{1,64}$")
+# Staff devices sign in by MAC (HotSpot login-by=mac, mac-as-username-and-password):
+# the router sends User-Name = User-Password = "AA:BB:CC:DD:EE:FF" and
+# Calling-Station-Id = the same MAC. Hubs stores device accounts in exactly that form.
+MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+_MAC_IN = (re.compile(r"^[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(\1[0-9A-Fa-f]{2}){4}$"),
+           re.compile(r"^[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}\.[0-9A-Fa-f]{4}$"))
 ADMIN_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 PW_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o/1/l/i: easy to read out loud
@@ -319,9 +325,27 @@ def ensure_site_policy(site_id: str, user_profile: str, interim: int) -> None:
 
 # --------------------------------------------------------------------------- users
 
+def normalize_mac(s: str) -> str | None:
+    """'aa-bb-cc-dd-ee-ff', 'aa:bb:..' or 'aabb.ccdd.eeff' -> 'AA:BB:CC:DD:EE:FF'; else None."""
+    s = (s or "").strip()
+    if not any(r.match(s) for r in _MAC_IN):
+        return None
+    h = re.sub(r"[^0-9A-Fa-f]", "", s).upper()
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+
+
+def canonical_username(u: str) -> str:
+    """MAC-looking names become the router's form; everything else is unchanged."""
+    return normalize_mac(u) or (u or "").strip()
+
+
+def is_device(u: str) -> bool:
+    return bool(MAC_RE.match(u or ""))
+
+
 def validate_username(u: str) -> str:
     if not USERNAME_RE.match(u or ""):
-        raise HubsError(f"invalid username {u!r}: use 1-64 of A-Z a-z 0-9 . _ @ -")
+        raise HubsError(f"invalid username {u!r}: use 1-64 of A-Z a-z 0-9 . _ @ - : (or a MAC address)")
     return u
 
 
@@ -338,8 +362,11 @@ def _set_password(con, username: str, pw: str) -> None:
 
 
 def user_add(site_id: str, username: str, password: str | None = None, note: str = "") -> str:
-    validate_username(username)
-    pw = validate_user_password(password) if password else gen_password()
+    username = validate_username(canonical_username(username))
+    if is_device(username):
+        pw = username  # MAC sign-in: the router sends the MAC as the password too
+    else:
+        pw = validate_user_password(password) if password else gen_password()
     con = site_db(site_id)
     with tx(con):
         if con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
@@ -354,6 +381,7 @@ def user_add(site_id: str, username: str, password: str | None = None, note: str
 
 
 def user_set_status(site_id: str, username: str, status: str) -> None:
+    username = canonical_username(username)
     con = site_db(site_id)
     with tx(con):
         if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
@@ -367,7 +395,11 @@ def user_set_status(site_id: str, username: str, status: str) -> None:
 
 
 def user_reset(site_id: str, username: str, password: str | None = None) -> str:
-    pw = validate_user_password(password) if password else gen_password()
+    username = canonical_username(username)
+    if is_device(username):
+        pw = username  # device accounts always use the MAC as password
+    else:
+        pw = validate_user_password(password) if password else gen_password()
     con = site_db(site_id)
     with tx(con):
         if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
@@ -379,6 +411,7 @@ def user_reset(site_id: str, username: str, password: str | None = None) -> str:
 
 
 def user_delete(site_id: str, username: str) -> None:
+    username = canonical_username(username)
     con = site_db(site_id)
     with tx(con):
         if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
@@ -404,18 +437,24 @@ def parse_import_csv(site_id: str, text: str) -> list[dict]:
     """Validate every row before anything is written. Columns: username,password,note
     (password optional: generated when blank). Raises HubsError listing all bad rows."""
     rdr = csv.DictReader(io.StringIO(text))
-    if not rdr.fieldnames or "username" not in [f.strip().lower() for f in rdr.fieldnames]:
-        raise HubsError("CSV needs a header row with at least: username[,password][,note]")
+    heads = [f.strip().lower() for f in (rdr.fieldnames or [])]
+    if "username" not in heads and "mac" not in heads:
+        raise HubsError("CSV needs a header row with at least: username[,password][,note]  (or for devices: mac[,note])")
     con = site_db(site_id)
     existing = {r[0].lower() for r in con.execute("SELECT username FROM hubs_users")}
     con.close()
     rows, errors, seen = [], [], set()
     for i, raw in enumerate(rdr, start=2):
         r = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items()}
-        u, pw, note = r.get("username", ""), r.get("password", ""), r.get("note", "")
+        u = canonical_username(r.get("username") or r.get("mac", ""))
+        pw, note = r.get("password", ""), r.get("note") or r.get("name", "")
         try:
+            if r.get("mac") and not r.get("username") and not is_device(u):
+                raise HubsError(f"not a MAC address: {r.get('mac')!r}")
             validate_username(u)
-            if pw:
+            if is_device(u):
+                pw = u
+            elif pw:
                 validate_user_password(pw)
         except HubsError as e:
             errors.append(f"line {i}: {e}")

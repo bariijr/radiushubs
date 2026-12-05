@@ -141,6 +141,8 @@ check("POST from a foreign Origin refused", s == 403)
 s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "npmuser", "note": "via proxy"},
                  origin="https://hubs.insider.co.tz")
 check("POST with public Origin + container Host accepted (NPM)", s == 200 and "npmuser" in d)
+s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "02-aa-bb-cc-dd-02", "note": "fictional printer"})
+check("add device by MAC: stored as AA:BB form, no password shown", s == 200 and "02:AA:BB:CC:DD:02" in d and 'class="pw"' not in d)
 c2 = Client(); c2.cookie = sa.cookie
 s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "webuser", "note": "web test"})
 m = re.search(r'<span class="pw">([^<]+)</span>', d)

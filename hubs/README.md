@@ -212,6 +212,29 @@ The router's own admin login (`/user aaa`) is never touched. The script never re
 
 The RADIUS reply sets `Mikrotik-Group = hubs-1dev`, which maps to that HotSpot user profile; the tests confirm it is in the reply. On the router, confirm with `/ip hotspot active print detail` during the pilot. The script's commands follow RouterOS 7 syntax but have **not been run on a router yet**: read the output of each step.
 
+## Staff devices: MAC sign-in
+
+Staff and office devices (printers, POS, PCs, staff phones) can get internet without
+the login page. Add them in Hubs as **devices** by MAC address: on the site page
+(**Add device**), with `./hubs user add <site> AA:BB:CC:11:22:33 --note office-printer`,
+or a CSV with columns `mac,note`. Any MAC form is accepted (`aa-bb-..`, `aa:bb:..`,
+`aabb.ccdd.eeff`) and stored as `AA:BB:CC:DD:EE:FF`, the form MikroTik sends.
+
+On the router the HotSpot profile needs `login-by=mac,http-chap,cookie` and
+`mac-auth-mode=mac-as-username-and-password` (section 3 of the generated script).
+The router then asks Hubs about each new device's MAC first; unknown MACs are rejected
+and get the normal login page.
+
+- A device account is accepted only when `Calling-Station-Id` (the real client MAC)
+  equals it, so typing a staff MAC into the login page from a phone does not work.
+- Disable/enable/delete work like any user. Device accounts have no password to reset.
+- If Hubs or the tunnel is down, MAC devices lose internet too. For devices that must
+  never go offline, also add a local bypass on the router:
+  `/ip hotspot ip-binding add mac-address=AA:BB:CC:11:22:33 type=bypassed comment="pos"`.
+- Phones use a random ("private") MAC per Wi-Fi network: turn it off for this network.
+- MAC addresses can be spoofed by a determined user; use this for staff devices, not as
+  strong authentication.
+
 ## One session per account
 
 **Enforced now (pilot default: refuse the second device):**

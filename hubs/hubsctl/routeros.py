@@ -88,7 +88,11 @@ def render(site, cfg: dict, secret: str) -> str:
 #    exist in Hubs can log in. Import the site's users first or do this in a
 #    quiet window. Existing sessions stay up.
 # ---------------------------------------------------------------------
-# /ip hotspot profile set [find name="{hsprof}"] use-radius=yes radius-accounting=yes radius-interim-update={interim}m
+# /ip hotspot profile set [find name="{hsprof}"] use-radius=yes radius-accounting=yes radius-interim-update={interim}m login-by=mac,http-chap,cookie mac-auth-mode=mac-as-username-and-password http-cookie-lifetime=1d
+# /ip hotspot user profile set [find name="{uprof}"] add-mac-cookie=no
+#   login-by=mac: staff devices added in Hubs as "devices" (MAC) get in without the login
+#   page; every other device falls through to the login page. Hubs only accepts a MAC
+#   account when the request comes from that MAC (Calling-Station-Id).
 # /radius set [find where service~"hotspot" and comment!="{tag}"] disabled=yes
 # /radius set [find comment="{tag}"] disabled=no
 #   Then: tester forgets the Wi-Fi, reconnects, logs in with the pilot account.
