@@ -172,6 +172,7 @@ for u in bulk1 bulk2 bulk3; do "$HUBS/hubs" user delete site-2 $u >/dev/null 2>&
 echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin >/dev/null
 echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
+"$HUBS/hubs" user delete site-2 npmuser >/dev/null 2>&1
 docker image inspect hubs-admin:1 >/dev/null 2>&1 || docker build -q -t hubs-admin:1 -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null
 PSEC=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 24)
 ( umask 077; printf 'HUBS_PORTAL_SECRET=%s\n' "$PSEC" > "$HUBS_VAR/admin.env" )

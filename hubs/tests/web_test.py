@@ -109,6 +109,8 @@ s, d, r = p.req("GET", "/")
 check("platform sees both site cards", "AM Electrical" in d and "Site 2" in d)
 check("security headers present", "frame-ancestors 'none'" in (r.getheader("Content-Security-Policy") or "")
       and r.getheader("X-Frame-Options") == "DENY")
+# Browsers send "Origin: null" on form POSTs under no-referrer, which fails the Origin check.
+check("Referrer-Policy lets browsers send a real Origin on forms", r.getheader("Referrer-Policy") == "same-origin")
 s, d, _ = p.req("GET", "/site/am-electrical/routeros.rsc")
 check("platform can download RouterOS script", s == 200 and "/radius add address=" in d)
 
