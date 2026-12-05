@@ -190,9 +190,10 @@ docker exec -d hubstest_nas1 perl -MIO::Socket::INET -e '$s=IO::Socket::INET->ne
 gstart(){ echo "Acct-Status-Type = Start, User-Name = \"pilot2\", Acct-Session-Id = \"$1\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:09\", Framed-IP-Address = 192.168.88.69, $MA"; }
 check "accounting Start for pilot2" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gstart k-$(date +%s))")" = ACCT_OK
 check "online list shows pilot2 with MAC and IP" bash -c "'$HUBS/hubs' online am-electrical | grep pilot2 | grep -q '02:00:00:00:00:09 *192.168.88.69'"
-"$HUBS/hubs" kick am-electrical pilot2 >/dev/null 2>&1
+"$HUBS/hubs" user disable am-electrical pilot2 >/dev/null 2>&1
 sleep 1
-check "disconnect reached the router from the site's RADIUS address" test "$(docker exec hubstest_nas1 cat /tmp/coa 2>/dev/null)" = 10.98.0.101
+"$HUBS/hubs" user enable am-electrical pilot2 >/dev/null 2>&1
+check "disabling an online user disconnects it (reached the router from the site's RADIUS address)" test "$(docker exec hubstest_nas1 cat /tmp/coa 2>/dev/null)" = 10.98.0.101
 check "disconnect recorded in the audit log" bash -c "'$HUBS/hubs' audit | grep -q 'session.disconnect'"
 check "report summarises usage" bash -c "'$HUBS/hubs' report am-electrical --days 1 | grep -q 'sessions'"
 "$HUBS/hubs" report am-electrical --days 1 --csv "$T/sessions.csv" >/dev/null

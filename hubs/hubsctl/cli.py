@@ -396,9 +396,12 @@ def cmd_user(a):
     if a.action in ("disable", "revoke", "enable"):
         st = "active" if a.action == "enable" else "disabled"
         core.user_set_status(a.site, a.username, st)
+        n = ops.request_kick(a.site, a.username, ACTOR) if st == "disabled" else 0
         with core.tx(con):
-            core.audit(con, ACTOR, f"user.{a.action}", a.site, f"user={a.username}")
-        out(f"{a.username} at {a.site}: {st}")
+            core.audit(con, ACTOR, f"user.{a.action}", a.site, f"user={a.username}" + (f" sessions={n}" if n else ""))
+        if n:
+            send_kicks(con, core.settings(con))
+        out(f"{a.username} at {a.site}: {st}" + (f"; {n} open session(s) disconnected" if n else ""))
         return
     if a.action == "delete":
         core.user_delete(a.site, a.username)

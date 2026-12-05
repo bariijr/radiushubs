@@ -519,8 +519,9 @@ class App(BaseHTTPRequestHandler):
                     return self.online_page(sess, site, f'<div class="flash ok"><b>{e(u)}</b> {msg}</div>')
                 if act in ("disable", "enable"):
                     core.user_set_status(sid, u, "disabled" if act == "disable" else "active")
+                    n = ops.request_kick(sid, u, actor) if act == "disable" else 0  # disabled = off the network too
                     with core.tx(con):
-                        core.audit(con, actor, f"user.{act}", sid, f"user={u}")
+                        core.audit(con, actor, f"user.{act}", sid, f"user={u}" + (f" sessions={n}" if n else ""))
                     return self.redirect(f"/site/{urllib.parse.quote(sid)}")
                 if act == "reset" and not core.is_device(u):
                     pw = core.user_reset(sid, u)
