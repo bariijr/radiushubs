@@ -66,7 +66,7 @@ def render(site, cfg: dict, secret: str) -> str:
     authentication-port=1812 accounting-port=1813 timeout=3s disabled=yes comment="{tag}"
 }}
 :if ([:len [/ip hotspot user profile find name="{uprof}"]] = 0) do={{
-  /ip hotspot user profile add name="{uprof}" shared-users=1 comment="{tag}: one device per account"
+  /ip hotspot user profile add name="{uprof}" shared-users=1
 }} else={{
   /ip hotspot user profile set [find name="{uprof}"] shared-users=1
 }}
