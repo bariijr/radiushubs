@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import core, routeros
+from . import core, ops, routeros
 from .core import HubsError
 
 ACTOR = f"cli:{os.environ.get('SUDO_USER') or getpass.getuser()}"
@@ -365,12 +365,18 @@ def cmd_user(a):
         return
     if a.username:
         a.username = core.canonical_username(a.username)
+    if a.action == "plan":
+        core.user_set_plan(a.site, a.username, a.plan or "")
+        with core.tx(con):
+            core.audit(con, ACTOR, "user.plan", a.site, f"user={a.username} plan={a.plan}")
+        out(f"{a.username} at {a.site} is now on plan {a.plan} (from the next login)")
+        return
     if a.action in ("add", "reset"):
         pw = None
         if a.password_stdin:
             pw = sys.stdin.readline().rstrip("\n")
         if a.action == "add":
-            pw = core.user_add(a.site, a.username, pw, a.note or "")
+            pw = core.user_add(a.site, a.username, pw, a.note or "", a.plan or core.STANDARD_PLAN)
         else:
             pw = core.user_reset(a.site, a.username, pw)
         with core.tx(con):
@@ -406,8 +412,9 @@ def cmd_import(a):
     core.get_site(con, a.site)
     text = Path(a.csv).read_text(encoding="utf-8-sig")
     rows = core.parse_import_csv(a.site, text)
-    gen = sum(1 for r in rows if not r["password"])
-    out(f"{len(rows)} valid row(s) for site {a.site}: {len(rows) - gen} with password, {gen} to generate.")
+    gen = sum(1 for r in rows if r["action"] == "add" and not r["password"] and not core.is_device(r["username"]))
+    adds = sum(1 for r in rows if r["action"] == "add")
+    out(f"{len(rows)} valid row(s) for site {a.site}: {adds} new, {len(rows) - adds} update(s), {gen} password(s) to generate.")
     if a.dry_run:
         out("Dry run: nothing written.")
         return
@@ -636,6 +643,7 @@ def cmd_reconcile(a):
                 print("hubs: vpn-link problems: " + "; ".join(probs), file=sys.stderr)
         except HubsError as ex:
             print(f"hubs: vpn-link: {ex}", file=sys.stderr)
+    send_kicks(con, cfg)
     if a.close_stale:
         for s in core.sites(con):
             with contextlib.suppress(HubsError):
@@ -645,6 +653,112 @@ def cmd_reconcile(a):
                         core.audit(con, "reconcile", "sessions.close-stale", s["id"], f"closed={n}")
     if not a.quiet and not added:
         out("reconcile: nothing to activate; vpn-link checked")
+
+
+def send_kicks(con, cfg) -> None:
+    """Send queued RADIUS Disconnect-Requests (from the website's Disconnect/Suspend) to each router."""
+    for site in core.sites(con):
+        sid = site["id"]
+        try:
+            kicks = ops.pending_kicks(sid)
+        except HubsError:
+            continue
+        if not kicks:
+            continue
+        ctr = f"{cfg['project']}_radius_{sid.replace('-', '_')}"
+        for k in kicks:
+            attrs = [f'User-Name = "{k["username"]}"']
+            if k["acctsessionid"]:
+                attrs.append(f'Acct-Session-Id = "{k["acctsessionid"]}"')
+            if k["framedip"]:
+                attrs.append(f"Framed-IP-Address = {k['framedip']}")
+            r = run(["docker", "exec", "-i", "-u", str(cfg["uid"]), ctr, "radclient", "-r", "2", "-t", "3",
+                     "-S", "/etc/freeradius/coa_secret", f"{site['nas_ip']}:3799", "disconnect"],
+                    check=False, input=", ".join(attrs) + "\n")
+            o = r.stdout + r.stderr
+            result = ("ack" if "Disconnect-ACK" in o else "nak (router refused or session gone)" if "Disconnect-NAK" in o
+                      else "no reply from router (check /radius incoming on the router)")
+            ops.finish_kick(sid, k["id"], result)
+            with core.tx(con):
+                core.audit(con, "reconcile", "session.disconnect", sid, f"user={k['username']} by={k['requested_by']} result={result}")
+
+
+def cmd_plan(a):
+    core.get_site(core.control(), a.site)
+    if a.action == "list":
+        for p in ops.plan_list(a.site):
+            out(f"{p['name']:<16} {p['label']:<24} {ops.plan_describe(p):<50} users={p['users']}")
+        return
+    if a.action == "set":
+        name = ops.plan_save(a.site, a.name, a.label or a.name, a.rate or "", a.daily_minutes, a.validity_hours)
+        out(f"plan {name} saved at {a.site} (applies at each user's next login)")
+    elif a.action == "delete":
+        ops.plan_delete(a.site, a.name)
+        out(f"plan {a.name} deleted at {a.site}")
+    con = core.control()
+    with core.tx(con):
+        core.audit(con, ACTOR, f"plan.{a.action}", a.site, f"plan={a.name}")
+
+
+def cmd_voucher(a):
+    con = core.control()
+    core.get_site(con, a.site)
+    if a.action == "make":
+        batch, codes = ops.voucher_batch(a.site, a.plan, a.count, a.note or "")
+        with core.tx(con):
+            core.audit(con, ACTOR, "voucher.batch", a.site, f"batch={batch} plan={a.plan} count={len(codes)}")
+        if a.out:
+            core.write_private(Path(a.out), "code\n" + "".join(c + "\n" for c in codes))
+            out(f"batch {batch}: {len(codes)} code(s) written to {a.out} (0600)")
+        else:
+            out(f"batch {batch}: {len(codes)} code(s); list with: ./hubs voucher show {a.site} {batch}")
+    elif a.action == "list":
+        for b in ops.voucher_batches(a.site):
+            out(f"{b['batch']:<26} plan={b['plan']:<14} total={b['total']:<4} used={b['used']:<4} disabled={b['disabled']} {b['note']}")
+    elif a.action == "show":
+        for c in ops.voucher_codes(a.site, a.batch):
+            out(f"{c['code']}  {c['status']:<8} {'used' if c['first_use'] else 'unused'}")
+
+
+def cmd_online(a):
+    core.get_site(core.control(), a.site)
+    rows = ops.online(a.site)
+    out(f"{'USER':<20} {'MAC':<18} {'IP':<15} {'PLAN':<12} {'TIME':>8} {'DOWN':>10} {'UP':>10}")
+    for r in rows:
+        out(f"{r['username']:<20} {r['mac']:<18} {r['ip']:<15} {r['plan']:<12} {ops.human_secs(r['seconds']):>8} "
+            f"{ops.human_bytes(r['down_bytes']):>10} {ops.human_bytes(r['up_bytes']):>10}")
+    out(f"{len(rows)} online at {a.site}")
+
+
+def cmd_kick(a):
+    con = core.control()
+    core.get_site(con, a.site)
+    n = ops.request_kick(a.site, a.username, ACTOR)
+    with core.tx(con):
+        core.audit(con, ACTOR, "session.disconnect-request", a.site, f"user={a.username} sessions={n}")
+    if n:
+        send_kicks(con, core.settings(con))
+    out(f"{n} session(s) of {a.username} disconnected (see ./hubs audit for the router's answer)")
+
+
+def cmd_report(a):
+    core.get_site(core.control(), a.site)
+    if a.csv:
+        core.write_private(Path(a.csv), ops.sessions_csv(a.site, a.days, a.start or "", a.end or ""))
+        out(f"sessions written to {a.csv}")
+        return
+    r = ops.usage_summary(a.site, a.days, a.start or "", a.end or "")
+    t = r["totals"]
+    out(f"{a.site}: {t['sessions']} sessions, {t['users']} users, {ops.human_secs(t['seconds'])} online, "
+        f"down {ops.human_bytes(t['down_bytes'])}, up {ops.human_bytes(t['up_bytes'])}; online now {r['online']}")
+    for d in r["daily"]:
+        out(f"  {d['day']}  sessions={d['sessions']:<5} users={d['users']:<4} {ops.human_secs(d['seconds']):>9} {ops.human_bytes(d['bytes']):>10}")
+
+
+def cmd_export(a):
+    core.get_site(core.control(), a.site)
+    core.write_private(Path(a.out), core.export_users_csv(a.site))
+    out(f"users of {a.site} written to {a.out} (no passwords)")
 
 
 def cmd_config(a):
@@ -695,9 +809,9 @@ def main(argv=None):
     p.set_defaults(fn=cmd_site)
 
     p = sp.add_parser("user", help="user list|add|reset|disable|revoke|enable|delete SITE [USERNAME]")
-    p.add_argument("action", choices=["list", "add", "reset", "disable", "revoke", "enable", "delete"])
+    p.add_argument("action", choices=["list", "add", "reset", "disable", "revoke", "enable", "delete", "plan"])
     p.add_argument("site"); p.add_argument("username", nargs="?")
-    p.add_argument("--note"); p.add_argument("--password-stdin", action="store_true")
+    p.add_argument("--note"); p.add_argument("--plan", help="plan for add / plan"); p.add_argument("--password-stdin", action="store_true")
     p.add_argument("--password-file", help="write the generated password once to this file (0600)")
     p.set_defaults(fn=cmd_user)
 
@@ -705,6 +819,32 @@ def main(argv=None):
     p.add_argument("site"); p.add_argument("csv")
     p.add_argument("--dry-run", action="store_true"); p.add_argument("--passwords-out")
     p.set_defaults(fn=cmd_import)
+
+    p = sp.add_parser("plan", help="plans (speed, minutes/day, validity): list|set|delete SITE [NAME]")
+    p.add_argument("action", choices=["list", "set", "delete"]); p.add_argument("site"); p.add_argument("name", nargs="?")
+    p.add_argument("--label"); p.add_argument("--rate", help="upload/download, e.g. 512k/512k")
+    p.add_argument("--daily-minutes", type=int, default=0); p.add_argument("--validity-hours", type=int, default=0)
+    p.set_defaults(fn=cmd_plan)
+
+    p = sp.add_parser("voucher", help="voucher codes: make|list|show SITE")
+    p.add_argument("action", choices=["make", "list", "show"]); p.add_argument("site"); p.add_argument("batch", nargs="?")
+    p.add_argument("--plan", default="standard"); p.add_argument("--count", type=int, default=10)
+    p.add_argument("--note"); p.add_argument("--out", help="write codes to this file (0600)")
+    p.set_defaults(fn=cmd_voucher)
+
+    p = sp.add_parser("online", help="who is online at a site, with MAC/IP/usage")
+    p.add_argument("site"); p.set_defaults(fn=cmd_online)
+
+    p = sp.add_parser("kick", help="disconnect a user's open sessions now (RADIUS Disconnect to the router)")
+    p.add_argument("site"); p.add_argument("username"); p.set_defaults(fn=cmd_kick)
+
+    p = sp.add_parser("report", help="usage summary (or --csv FILE for all sessions) for a period")
+    p.add_argument("site"); p.add_argument("--days", type=int, default=7)
+    p.add_argument("--start"); p.add_argument("--end"); p.add_argument("--csv")
+    p.set_defaults(fn=cmd_report)
+
+    p = sp.add_parser("export", help="write all users of a site as an import template CSV (no passwords)")
+    p.add_argument("site"); p.add_argument("out"); p.set_defaults(fn=cmd_export)
 
     p = sp.add_parser("admin", help="web admin accounts: list|add|passwd|disable|enable")
     p.add_argument("action", choices=["list", "add", "set", "passwd", "disable", "enable"])

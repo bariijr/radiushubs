@@ -68,7 +68,8 @@ check "vpn-link check clean" "$HUBS/hubs" vpn-link check --quiet
 sleep 2
 
 echo "== users (same username at both sites, different passwords)"
-for u in pilot1 pilot2 guest-a guest-b 02:AA:BB:CC:DD:01 02:AA:BB:CC:DD:03; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
+for u in pilot1 pilot2 guest-a guest-b guest1 02:AA:BB:CC:DD:01 02:AA:BB:CC:DD:03; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM radacct WHERE username IN ('guest1','pilot2') OR username GLOB '[1-9]*'\"); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" 2>/dev/null || true
 "$HUBS/hubs" user delete site-2 pilot1 >/dev/null 2>&1
 "$HUBS/hubs" sessions am-electrical --close-stale 0 >/dev/null
 P1=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x1
@@ -159,6 +160,54 @@ check "device CSV (mac,note) imported" "$HUBS/hubs" import am-electrical "$(dirn
 check "imported device signs in by MAC" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq 02:AA:BB:CC:DD:03 02:aa:bb:cc:dd:03)")" = ACCEPT
 "$HUBS/hubs" user disable am-electrical 02:aa:bb:cc:dd:03 >/dev/null
 check "disabled device refused" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(devreq 02:AA:BB:CC:DD:03 02:AA:BB:CC:DD:03)")" = REJECT
+
+echo "== plans: speed, minutes per day, validity after first login"
+T=$(dirname "$HUBS_VAR")
+radout(){ printf '%s\n' "$4" | docker exec -u 1000 -i hubstest_$1 radclient -x -r 1 -t 4 -S "/secrets/$3/secret" "$2" auth 2>&1; }
+"$HUBS/hubs" plan set am-electrical guest-30m --label "Guest 30 min" --rate 512k/512k --daily-minutes 30 >/dev/null
+"$HUBS/hubs" plan set am-electrical daypass --label "Day pass" --rate 2M/2M --validity-hours 1 >/dev/null
+echo "Guest-pass-1" | "$HUBS/hubs" user add am-electrical guest1 --plan guest-30m --password-stdin >/dev/null
+O=$(radout nas1 10.98.0.101:1812 am-electrical "$(pap guest1 Guest-pass-1)")
+ST=$(sed -n 's/.*Session-Timeout = \([0-9]*\).*/\1/p' <<<"$O" | head -1)
+check "guest plan: accepted with 512k/512k rate limit" grep -q 'Mikrotik-Rate-Limit = "512k/512k"' <<<"$O"
+check "guest plan: Session-Timeout at most 30 min" test -n "$ST" -a "${ST:-0}" -gt 0 -a "${ST:-9999}" -le 1800
+gstop(){ echo "Acct-Status-Type = Stop, User-Name = \"$1\", Acct-Session-Id = \"$2\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:0$3\", Framed-IP-Address = 192.168.88.6$3, Acct-Session-Time = $4, Acct-Input-Octets = 1000, Acct-Output-Octets = 5000, $5 $MA"; }
+check "accounting: 30 minutes used today" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gstop guest1 g1-$(date +%s) 1 1800 "")")" = ACCT_OK
+check "guest plan: refused after the daily 30 minutes" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap guest1 Guest-pass-1)")" = REJECT
+"$HUBS/hubs" voucher make am-electrical --plan daypass --count 2 --out "$T/codes.txt" >/dev/null
+V1=$(sed -n 2p "$T/codes.txt"); V2=$(sed -n 3p "$T/codes.txt")
+O=$(radout nas1 10.98.0.101:1812 am-electrical "$(pap "$V1" "$V1")")
+ST=$(sed -n 's/.*Session-Timeout = \([0-9]*\).*/\1/p' <<<"$O" | head -1)
+check "voucher: new code accepted, valid at most 1 h" test -n "$ST" -a "${ST:-0}" -gt 0 -a "${ST:-9999}" -le 3600
+check "voucher: rate limit from its plan" grep -q 'Mikrotik-Rate-Limit = "2M/2M"' <<<"$O"
+check "accounting: voucher first used 2 h ago" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gstop "$V2" v2-$(date +%s) 2 60 "Event-Timestamp = $(( $(date +%s) - 7200 )),")")" = ACCT_OK
+check "voucher: refused once its validity has run out" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap "$V2" "$V2")")" = REJECT
+check "voucher list shows the batch with 1 used" bash -c "'$HUBS/hubs' voucher list am-electrical | grep -q 'total=2 *used=1'"
+
+echo "== monitoring and disconnect (RADIUS Disconnect-Request to the router)"
+docker exec hubstest_nas1 rm -f /tmp/coa
+docker exec -d hubstest_nas1 perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>3799,Proto=>"udp") or die; $s->recv($b,4096); open F,">/tmp/coa"; print F $s->peerhost; close F'
+gstart(){ echo "Acct-Status-Type = Start, User-Name = \"pilot2\", Acct-Session-Id = \"$1\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:09\", Framed-IP-Address = 192.168.88.69, $MA"; }
+check "accounting Start for pilot2" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gstart k-$(date +%s))")" = ACCT_OK
+check "online list shows pilot2 with MAC and IP" bash -c "'$HUBS/hubs' online am-electrical | grep pilot2 | grep -q '02:00:00:00:00:09 *192.168.88.69'"
+"$HUBS/hubs" kick am-electrical pilot2 >/dev/null 2>&1
+sleep 1
+check "disconnect reached the router from the site's RADIUS address" test "$(docker exec hubstest_nas1 cat /tmp/coa 2>/dev/null)" = 10.98.0.101
+check "disconnect recorded in the audit log" bash -c "'$HUBS/hubs' audit | grep -q 'session.disconnect'"
+check "report summarises usage" bash -c "'$HUBS/hubs' report am-electrical --days 1 | grep -q 'sessions'"
+"$HUBS/hubs" report am-electrical --days 1 --csv "$T/sessions.csv" >/dev/null
+check "sessions CSV has guest1 with its MAC" grep -q 'guest1,user,guest-30m,02:00:00:00:00:01' "$T/sessions.csv"
+
+echo "== export, edit and re-import (update existing users)"
+"$HUBS/hubs" export am-electrical "$T/export.csv" >/dev/null
+check "export lists users with plan, without passwords" grep -qx 'guest1,,guest-30m,active,' "$T/export.csv"
+check "export leaves vouchers out" bash -c "! grep -q '^$V1,' '$T/export.csv'"
+sed 's/^guest1,,guest-30m,active,$/guest1,,standard,disabled,moved/' "$T/export.csv" > "$T/reimport.csv"
+check "re-import of the edited export applies" "$HUBS/hubs" import am-electrical "$T/reimport.csv"
+check "re-import disabled guest1" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap guest1 Guest-pass-1)")" = REJECT
+check "re-import kept other passwords (pilot2 unchanged)" bash -c "'$HUBS/hubs' user list am-electrical | grep -q '^pilot2 *active'"
+"$HUBS/hubs" export am-electrical "$T/export2.csv" >/dev/null
+check "re-import moved guest1 to standard with the new note" grep -qx 'guest1,,standard,disabled,moved' "$T/export2.csv"
 
 echo "== secrets stay out of logs"
 LOGS=$(docker logs hubstest_radius_am_electrical 2>&1; docker logs hubstest_radius_site_2 2>&1)

@@ -286,7 +286,41 @@ CREATE TABLE IF NOT EXISTS nasreload (nasipaddress varchar(15) PRIMARY KEY, relo
 CREATE TABLE IF NOT EXISTS hubs_users (username TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS hubs_plans (name TEXT PRIMARY KEY, label TEXT NOT NULL,
+  rate TEXT NOT NULL DEFAULT '', daily_minutes INTEGER NOT NULL DEFAULT 0,
+  validity_hours INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS hubs_kicks (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL,
+  acctsessionid TEXT NOT NULL DEFAULT '', framedip TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL, done_at INTEGER, result TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS acct_start ON radacct(acctstarttime);
 """
+
+# Columns added after the first release (ALTER TABLE on existing site databases).
+_SITE_COLUMNS = {"hubs_users": [("kind", "TEXT NOT NULL DEFAULT 'user'"),
+                                ("plan", "TEXT NOT NULL DEFAULT 'standard'"),
+                                ("batch", "TEXT NOT NULL DEFAULT ''")]}
+_SITE_MIGRATED: set[str] = set()
+STANDARD_PLAN = "standard"
+PLAN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,23}$")
+RATE_RE = re.compile(r"^\d{1,6}[kM]/\d{1,6}[kM]$")
+
+
+def _migrate_site(con, key: str) -> None:
+    if key in _SITE_MIGRATED:
+        return
+    con.executescript(SITE_SCHEMA)
+    for table, cols in _SITE_COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    t = now()
+    con.execute("INSERT OR IGNORE INTO hubs_plans(name,label,rate,daily_minutes,validity_hours,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)", (STANDARD_PLAN, "Standard (no limits)", "", 0, 0, t, t))
+    for (u,) in con.execute("SELECT username FROM hubs_users WHERE kind='user'").fetchall():
+        if MAC_RE.match(u):
+            con.execute("UPDATE hubs_users SET kind='device' WHERE username=?", (u,))
+    _SITE_MIGRATED.add(key)
 
 
 def site_dir(site_id: str) -> Path:
@@ -304,23 +338,48 @@ def site_db(site_id: str, create: bool = False) -> sqlite3.Connection:
     con = _connect(p)
     if create:
         con.execute("PRAGMA journal_mode=WAL")
-        con.executescript(SITE_SCHEMA)
+    _migrate_site(con, str(p))
     return con
 
 
+def plan_group(plan: str) -> str:
+    """RADIUS group for a plan. The standard plan keeps the original group name."""
+    return DEFAULT_GROUP if plan == STANDARD_PLAN else f"plan-{plan}"
+
+
+def _write_plan_group(con, plan: sqlite3.Row, user_profile: str, interim: int) -> None:
+    g = plan_group(plan["name"])
+    con.execute("DELETE FROM radgroupcheck WHERE groupname=?", (g,))
+    con.execute("DELETE FROM radgroupreply WHERE groupname=?", (g,))
+    checks = [("Simultaneous-Use", "1")]
+    if plan["daily_minutes"]:
+        checks.append(("Max-Daily-Session", str(plan["daily_minutes"] * 60)))   # sqlcounter dailycounter
+    if plan["validity_hours"]:
+        checks.append(("Expire-After", str(plan["validity_hours"] * 3600)))     # sqlcounter expire_on_login
+    replies = [("Mikrotik-Group", user_profile), ("Acct-Interim-Interval", str(interim))]
+    if plan["rate"]:
+        replies.append(("Mikrotik-Rate-Limit", plan["rate"]))
+    for a, v in checks:
+        con.execute("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,?,?,?)", (g, a, ":=", v))
+    for a, v in replies:
+        con.execute("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,?,?,?)", (g, a, ":=", v))
+
+
 def ensure_site_policy(site_id: str, user_profile: str, interim: int) -> None:
-    """Group policy: one concurrent session, MikroTik user profile, interim interval."""
+    """Group policy per plan: one concurrent session, MikroTik user profile, interim interval,
+    plus the plan's speed, daily minutes and validity."""
     con = site_db(site_id, create=True)
     with tx(con):
-        con.execute("DELETE FROM radgroupcheck WHERE groupname=?", (DEFAULT_GROUP,))
-        con.execute("DELETE FROM radgroupreply WHERE groupname=?", (DEFAULT_GROUP,))
-        con.execute("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,?,?,?)",
-                    (DEFAULT_GROUP, "Simultaneous-Use", ":=", "1"))
-        con.execute("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,?,?,?)",
-                    (DEFAULT_GROUP, "Mikrotik-Group", ":=", user_profile))
-        con.execute("INSERT INTO radgroupreply(groupname,attribute,op,value) VALUES(?,?,?,?)",
-                    (DEFAULT_GROUP, "Acct-Interim-Interval", ":=", str(interim)))
+        for plan in con.execute("SELECT * FROM hubs_plans").fetchall():
+            _write_plan_group(con, plan, user_profile, interim)
     con.close()
+
+
+def refresh_site_policy(site_id: str) -> None:
+    con = control()
+    site, cfg = get_site(con, site_id), settings(con)
+    con.close()
+    ensure_site_policy(site_id, site["user_profile"], int(cfg["interim_interval"]))
 
 
 # --------------------------------------------------------------------------- users
@@ -361,7 +420,23 @@ def _set_password(con, username: str, pw: str) -> None:
                 (username, "Cleartext-Password", ":=", pw))
 
 
-def user_add(site_id: str, username: str, password: str | None = None, note: str = "") -> str:
+def _require_plan(con, plan: str) -> str:
+    plan = (plan or STANDARD_PLAN).strip().lower()
+    if not con.execute("SELECT 1 FROM hubs_plans WHERE name=?", (plan,)).fetchone():
+        raise HubsError(f"no plan '{plan}' at this site")
+    return plan
+
+
+def _insert_user(con, username: str, pw: str, note: str, plan: str, kind: str, batch: str = "") -> None:
+    t = now()
+    con.execute("INSERT INTO hubs_users(username,note,status,created_at,updated_at,kind,plan,batch) VALUES(?,?,?,?,?,?,?,?)",
+                (username, note[:200], "active", t, t, kind, plan, batch))
+    _set_password(con, username, pw)
+    con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)", (username, plan_group(plan)))
+
+
+def user_add(site_id: str, username: str, password: str | None = None, note: str = "",
+             plan: str = STANDARD_PLAN) -> str:
     username = validate_username(canonical_username(username))
     if is_device(username):
         pw = username  # MAC sign-in: the router sends the MAC as the password too
@@ -369,15 +444,25 @@ def user_add(site_id: str, username: str, password: str | None = None, note: str
         pw = validate_user_password(password) if password else gen_password()
     con = site_db(site_id)
     with tx(con):
+        plan = _require_plan(con, plan)
         if con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
             raise HubsError(f"user '{username}' already exists at site '{site_id}'")
-        t = now()
-        con.execute("INSERT INTO hubs_users(username,note,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-                    (username, note[:200], "active", t, t))
-        _set_password(con, username, pw)
-        con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)", (username, DEFAULT_GROUP))
+        _insert_user(con, username, pw, note, plan, "device" if is_device(username) else "user")
     con.close()
     return pw
+
+
+def user_set_plan(site_id: str, username: str, plan: str) -> None:
+    username = canonical_username(username)
+    con = site_db(site_id)
+    with tx(con):
+        plan = _require_plan(con, plan)
+        if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
+            raise HubsError(f"no user '{username}' at site '{site_id}'")
+        con.execute("UPDATE hubs_users SET plan=?, updated_at=? WHERE username=?", (plan, now(), username))
+        con.execute("DELETE FROM radusergroup WHERE username=?", (username,))
+        con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)", (username, plan_group(plan)))
+    con.close()
 
 
 def user_set_status(site_id: str, username: str, status: str) -> None:
@@ -421,50 +506,79 @@ def user_delete(site_id: str, username: str) -> None:
     con.close()
 
 
-def user_list(site_id: str) -> list[dict]:
+def user_list(site_id: str, kinds: tuple[str, ...] | None = None) -> list[dict]:
     """Never returns password material."""
     con = site_db(site_id)
-    rows = con.execute("""
-      SELECT u.username, u.note, u.status, u.created_at,
+    where, args = "", ()
+    if kinds:
+        where, args = f"WHERE u.kind IN ({','.join('?' * len(kinds))})", tuple(kinds)
+    rows = con.execute(f"""
+      SELECT u.username, u.note, u.status, u.created_at, u.kind, u.plan, u.batch,
         (SELECT MAX(authdate) FROM radpostauth p WHERE p.username=u.username AND p.reply='Access-Accept') AS last_ok,
-        (SELECT COUNT(*) FROM radacct a WHERE a.username=u.username AND a.acctstoptime IS NULL) AS online
-      FROM hubs_users u ORDER BY u.username""").fetchall()
+        (SELECT COUNT(*) FROM radacct a WHERE a.username=u.username AND a.acctstoptime IS NULL) AS online,
+        (SELECT MIN(acctstarttime) FROM radacct a WHERE a.username=u.username) AS first_use
+      FROM hubs_users u {where} ORDER BY u.username""", args).fetchall()
     con.close()
     return [dict(r) for r in rows]
 
 
+IMPORT_COLUMNS = ["username", "password", "plan", "status", "note"]
+
+
+def export_users_csv(site_id: str) -> str:
+    """All users and devices (not vouchers) as an import template. Never includes passwords:
+    a blank password on re-upload means 'unchanged'."""
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(IMPORT_COLUMNS)
+    for u in user_list(site_id, ("user", "device")):
+        note = u["note"]
+        w.writerow([u["username"], "", u["plan"], u["status"], ("'" + note) if note[:1] in "=+-@" and note else note])
+    return out.getvalue()
+
+
 def parse_import_csv(site_id: str, text: str) -> list[dict]:
-    """Validate every row before anything is written. Columns: username,password,note
-    (password optional: generated when blank). Raises HubsError listing all bad rows."""
+    """Validate every row before anything is written. Columns: username,password,plan,status,note
+    (or mac,note for devices). New usernames are added; existing ones are updated (plan, status,
+    note; password only when filled in). Raises HubsError listing all bad rows."""
     rdr = csv.DictReader(io.StringIO(text))
     heads = [f.strip().lower() for f in (rdr.fieldnames or [])]
     if "username" not in heads and "mac" not in heads:
-        raise HubsError("CSV needs a header row with at least: username[,password][,note]  (or for devices: mac[,note])")
+        raise HubsError("CSV needs a header row with at least: username[,password,plan,status,note]  (or for devices: mac[,note])")
     con = site_db(site_id)
-    existing = {r[0].lower() for r in con.execute("SELECT username FROM hubs_users")}
+    existing = {r[0]: r[1] for r in con.execute("SELECT username, kind FROM hubs_users")}
+    plans = {r[0] for r in con.execute("SELECT name FROM hubs_plans")}
     con.close()
     rows, errors, seen = [], [], set()
     for i, raw in enumerate(rdr, start=2):
-        r = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items()}
+        r = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items() if k}
+        if not any(r.values()):
+            continue
         u = canonical_username(r.get("username") or r.get("mac", ""))
         pw, note = r.get("password", ""), r.get("note") or r.get("name", "")
+        plan, status = (r.get("plan") or "").lower(), (r.get("status") or "").lower()
         try:
             if r.get("mac") and not r.get("username") and not is_device(u):
                 raise HubsError(f"not a MAC address: {r.get('mac')!r}")
             validate_username(u)
+            if existing.get(u) == "voucher":
+                raise HubsError(f"{u!r} is a voucher code; manage it on the Vouchers page")
             if is_device(u):
-                pw = u
+                pw = ""  # devices always use their MAC
             elif pw:
                 validate_user_password(pw)
+            if plan and plan not in plans:
+                raise HubsError(f"unknown plan {plan!r} (plans: {', '.join(sorted(plans))})")
+            if status and status not in ("active", "disabled"):
+                raise HubsError(f"status must be active or disabled, not {status!r}")
         except HubsError as e:
             errors.append(f"line {i}: {e}")
             continue
-        if u.lower() in seen:
+        if u in seen:
             errors.append(f"line {i}: duplicate username {u!r} in file")
-        elif u.lower() in existing:
-            errors.append(f"line {i}: {u!r} already exists at site '{site_id}'")
-        seen.add(u.lower())
-        rows.append({"username": u, "password": pw, "note": note[:200]})
+        seen.add(u)
+        rows.append({"username": u, "password": pw, "note": note[:200], "plan": plan, "status": status,
+                     "action": "update" if u in existing else "add"})
     if errors:
         raise HubsError("import rejected, nothing written:\n  " + "\n  ".join(errors[:50]))
     if not rows:
@@ -473,20 +587,41 @@ def parse_import_csv(site_id: str, text: str) -> list[dict]:
 
 
 def import_users(site_id: str, rows: list[dict]) -> list[tuple[str, str]]:
-    """All-or-nothing. Returns (username, generated_password) for rows without a password."""
+    """All-or-nothing. Returns (username, generated_password) for new users without a password."""
     generated = []
     con = site_db(site_id)
     with tx(con):
         t = now()
         for r in rows:
-            pw = r["password"] or gen_password()
-            if not r["password"]:
-                generated.append((r["username"], pw))
-            con.execute("INSERT INTO hubs_users(username,note,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-                        (r["username"], r["note"], "active", t, t))
-            _set_password(con, r["username"], pw)
-            con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)",
-                        (r["username"], DEFAULT_GROUP))
+            u = r["username"]
+            plan = _require_plan(con, r.get("plan") or STANDARD_PLAN) if (r.get("plan") or r["action"] == "add") else ""
+            if r["action"] == "add":
+                if is_device(u):
+                    pw = u
+                else:
+                    pw = r["password"] or gen_password()
+                    if not r["password"]:
+                        generated.append((u, pw))
+                _insert_user(con, u, pw, r["note"], plan, "device" if is_device(u) else "user")
+                if r.get("status") == "disabled":
+                    con.execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,?,?,?)",
+                                (u, "Auth-Type", ":=", "Reject"))
+                    con.execute("UPDATE hubs_users SET status='disabled' WHERE username=?", (u,))
+                continue
+            # update existing
+            con.execute("UPDATE hubs_users SET note=?, updated_at=? WHERE username=?", (r["note"], t, u))
+            if plan:
+                con.execute("UPDATE hubs_users SET plan=? WHERE username=?", (plan, u))
+                con.execute("DELETE FROM radusergroup WHERE username=?", (u,))
+                con.execute("INSERT INTO radusergroup(username,groupname,priority) VALUES(?,?,1)", (u, plan_group(plan)))
+            if r["password"] and not is_device(u):
+                _set_password(con, u, r["password"])
+            if r.get("status"):
+                con.execute("UPDATE hubs_users SET status=? WHERE username=?", (r["status"], u))
+                con.execute("DELETE FROM radcheck WHERE username=? AND attribute='Auth-Type'", (u,))
+                if r["status"] == "disabled":
+                    con.execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,?,?,?)",
+                                (u, "Auth-Type", ":=", "Reject"))
     con.close()
     return generated
 
@@ -618,6 +753,7 @@ def render_raddb(site: sqlite3.Row, dest: Path) -> None:
                .replace("__SITE__", site["id"]).replace("__NAS_IP__", site["nas_ip"])
                .replace("__SECRET__", read_secret(site["id"])))
     write_private(dest / "clients.conf", clients)
+    write_private(dest / "coa_secret", read_secret(site["id"]) + "\n")  # radclient -S for Disconnect-Request
     for root, dirs, files in os.walk(dest):
         os.chmod(root, 0o700)
         for f in files:
@@ -655,6 +791,7 @@ def render_compose(con) -> str:
             f"      HUBS_NAS_IP: {s['nas_ip']}",
             f"      HUBS_VPN_GW: {cfg['vpn_gw_ip'] if cfg['mode'] == 'wg-easy' else ''}",
             f"      HUBS_UID: \"{uid}\"",
+            "      TZ: Africa/Dar_es_Salaam",
             "    volumes:",
             f"      - {VAR}/sites/{sid}/raddb:/etc/freeradius:ro",
             f"      - {VAR}/sites/{sid}/db:/data",
@@ -682,6 +819,7 @@ def render_compose(con) -> str:
         "    environment:",
         "      HUBS_VAR: /var/hubs",
         "      HUBS_COOKIE_SECURE: \"1\"",
+        "      TZ: EAT-3",
         *([f"    env_file: [{VAR}/admin.env]"] if (VAR / "admin.env").exists() else []),
         "    volumes:",
         f"      - {VAR}/control:/var/hubs/control",
@@ -718,6 +856,9 @@ def vpn_rules(con) -> list[list[str]]:
         ["iptables", "-t", "nat", "-N", "HUBS-DNAT"], ["iptables", "-t", "nat", "-F", "HUBS-DNAT"],
         ["iptables", "-N", "HUBS-IN"], ["iptables", "-F", "HUBS-IN"],
         ["iptables", "-N", "HUBS-OUT"], ["iptables", "-F", "HUBS-OUT"],
+        ["iptables", "-t", "nat", "-N", "HUBS-SNAT"], ["iptables", "-t", "nat", "-F", "HUBS-SNAT"],
+        # Replies to Disconnect-Requests sent from the containers come back in here.
+        ["iptables", "-A", "HUBS-IN", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
     ]
     for s in sites(con):
         cmds.append(["iptables", "-t", "nat", "-A", "HUBS-DNAT", "-i", wg, "-s", f"{s['nas_ip']}/32",
@@ -726,6 +867,13 @@ def vpn_rules(con) -> list[list[str]]:
         cmds.append(["iptables", "-A", "HUBS-IN", "-i", wg, "-s", f"{s['nas_ip']}/32", "-d", f"{s['container_ip']}/32",
                      "-p", "udp", "-m", "multiport", "--dports", "1812,1813",
                      "-m", "conntrack", "--ctorigdst", f"{s['radius_alias']}/32", "-j", "ACCEPT"])
+    for s in sites(con):
+        # Disconnect-Request (RFC 5176, UDP 3799) container -> its own router only, sent from the
+        # site's RADIUS alias so the router (which only knows 10.8.0.x) accepts and routes it.
+        cmds.append(["iptables", "-A", "HUBS-OUT", "-s", f"{s['container_ip']}/32", "-d", f"{s['nas_ip']}/32",
+                     "-p", "udp", "--dport", "3799", "-j", "ACCEPT"])
+        cmds.append(["iptables", "-t", "nat", "-A", "HUBS-SNAT", "-s", f"{s['container_ip']}/32", "-d", f"{s['nas_ip']}/32",
+                     "-p", "udp", "--dport", "3799", "-j", "SNAT", "--to-source", s["radius_alias"]])
     cmds += [
         ["iptables", "-A", "HUBS-IN", "-j", "DROP"],
         ["iptables", "-A", "HUBS-OUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
@@ -735,6 +883,7 @@ def vpn_rules(con) -> list[list[str]]:
     hooks = [
         ["-t", "nat", "PREROUTING", "-j", "HUBS-DNAT"],
         ["-t", "nat", "POSTROUTING", "-d", net, "-j", "ACCEPT"],
+        ["-t", "nat", "POSTROUTING", "-s", net, "-j", "HUBS-SNAT"],
         ["FORWARD", "-d", net, "-j", "HUBS-IN"],
         ["FORWARD", "-s", net, "-j", "HUBS-OUT"],
     ]

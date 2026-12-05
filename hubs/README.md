@@ -235,6 +235,33 @@ and get the normal login page.
 - MAC addresses can be spoofed by a determined user; use this for staff devices, not as
   strong authentication.
 
+## Plans, vouchers, monitoring and reports
+
+**Plans** (per site, website *Plans* tab or `./hubs plan set SITE NAME --rate 512k/512k --daily-minutes 30
+--validity-hours 24`): speed (`Mikrotik-Rate-Limit`, upload/download), online minutes per calendar day (reset at
+midnight Africa/Dar_es_Salaam) and validity counted from the first login. Every account is on one plan
+(`standard` = no limits). Changes apply from the next login; nothing restarts. Limits are enforced by FreeRADIUS
+`sqlcounter` (`dailycounter`, `expire_on_login`) from the accounting data, and the router gets `Session-Timeout`
+for the time left.
+
+**Vouchers** (*Vouchers* tab or `./hubs voucher make SITE --plan daypass --count 50`): 10-digit codes, username =
+password = code, one device at a time, limits from the plan (24 valid hours = a day pass from first use). Print
+from the batch page (browser Print / PDF). *Disable unused* kills a lost batch.
+
+**Online now** (*Online* tab or `./hubs online SITE`): user, device MAC and IP, plan, time and data.
+*Disconnect* / *Suspend* (or `./hubs kick SITE USER`) queue a RADIUS Disconnect-Request; `./hubs reconcile`
+(cron, every 2 min) sends it to the router from the site's RADIUS alias (SNAT in wg-easy, chain `HUBS-SNAT`).
+The router needs `/radius incoming set accept=yes` and an input rule for UDP 3799 from the alias (script
+section 2b).
+
+**Reports** (*Reports* tab or `./hubs report SITE --days 30 [--csv FILE]`): sessions, people/devices, time,
+data, login results, per day and top users; CSV of every session (formula-safe). The dashboard shows today's
+totals across all sites.
+
+**Export / re-import**: *Download users (CSV)* (or `./hubs export SITE FILE`) gives every user and device as
+`username,password,plan,status,note` with passwords blank. Edit and upload it on *Bulk import*: new usernames
+are added, existing ones updated; a blank password keeps the current one.
+
 ## One session per account
 
 **Enforced now (pilot default: refuse the second device):**

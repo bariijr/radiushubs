@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from hubsctl import core  # noqa: E402
+from hubsctl import core, ops  # noqa: E402
 from hubsctl.core import HubsError  # noqa: E402
 
 SECURE = os.environ.get("HUBS_COOKIE_SECURE", "1") == "1"
@@ -91,6 +91,14 @@ input[type=checkbox]{padding:0}textarea{border:1px solid #d4d4d8;border-radius:1
 .login{max-width:380px;margin:80px auto}.login .card{padding:28px}.login input{width:100%;margin:6px 0 14px}
 .tag{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;background:#dcfce7;color:#166534}
 .tag.off{background:#fee2e2;color:#991b1b}.muted{color:var(--muted);font-size:13px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}.tabs a{padding:7px 16px;border-radius:999px;background:#e4e4e7;color:var(--charcoal);text-decoration:none;font-size:14px;font-weight:600}
+.tabs a.on{background:var(--charcoal);color:#fff}.mb{margin-bottom:16px}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin-bottom:16px}
+.stat{background:#fff;border-radius:16px;padding:14px 16px;box-shadow:0 1px 3px rgba(0,0,0,.08)}.stat b{display:block;font-size:22px}
+.stat span{color:var(--muted);font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
+.vgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.voucher{border:1px dashed #a1a1aa;border-radius:12px;padding:12px;text-align:center;background:#fff;break-inside:avoid}
+.voucher b{display:block;font-family:ui-monospace,monospace;font-size:20px;letter-spacing:2px;margin:6px 0}.voucher span{font-size:12px;color:var(--muted)}
+@media print{header,.noprint,.tabs{display:none}main{margin:0;max-width:none}body{background:#fff}}
 """
 
 
@@ -274,6 +282,23 @@ class App(BaseHTTPRequestHandler):
                     return self.site_page(sess, site)
                 if len(parts) == 3 and parts[2] == "import":
                     return self.import_page(sess, site)
+                qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+                if len(parts) == 3 and parts[2] == "online":
+                    return self.online_page(sess, site)
+                if len(parts) == 3 and parts[2] == "plans":
+                    return self.plans_page(sess, site)
+                if len(parts) == 3 and parts[2] == "vouchers":
+                    return self.vouchers_page(sess, site)
+                if len(parts) == 4 and parts[2] == "vouchers":
+                    return self.voucher_print(sess, site, urllib.parse.unquote(parts[3]))
+                if len(parts) == 3 and parts[2] == "reports":
+                    return self.reports_page(sess, site, qs)
+                if len(parts) == 3 and parts[2] == "sessions.csv":
+                    return self.csv_download(sess, site, "report.sessions",
+                                             ops.sessions_csv(site["id"], self.days(qs), qs.get("start", ""), qs.get("end", "")),
+                                             f"{site['id']}-sessions.csv")
+                if len(parts) == 3 and parts[2] == "users.csv":
+                    return self.csv_download(sess, site, "user.export", core.export_users_csv(site["id"]), f"{site['id']}-users.csv")
                 if len(parts) == 3 and parts[2] == "routeros.rsc" and sess["role"] == "platform":
                     return self.routeros(sess, site)
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
@@ -359,14 +384,27 @@ class App(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ views
     def dashboard(self, sess):
         cards = []
+        tot = {"online": 0, "sessions": 0, "users": 0, "bytes": 0, "seconds": 0}
         for s in self.scoped_sites(sess):
             st = core.site_stats(s["id"])
+            try:
+                today = ops.usage_summary(s["id"], 1)
+            except HubsError:
+                today = {"online": 0, "totals": {"sessions": 0, "users": 0, "seconds": 0, "up_bytes": 0, "down_bytes": 0}}
+            tt = today["totals"]
+            tot["online"] += today["online"]
+            tot["sessions"] += tt["sessions"]
+            tot["users"] += tt["users"]
+            tot["seconds"] += tt["seconds"]
+            tot["bytes"] += tt["up_bytes"] + tt["down_bytes"]
             cards.append(f"""<div class="card"><a class="title" href="/site/{e(s['id'])}"><h2>{e(s['name'])}</h2></a>
 <div class="kv"><span>Router (NAS)</span><span>{e(s['nas_ip'])}</span><span>RADIUS</span><span>{e(s['radius_alias'])}</span>
 <span>Users</span><span>{e(st['users'])}</span><span>Online now</span><span>{e(st['online'])}</span>
 <span>Last auth</span><span>{e(st['last_auth'] or 'never')} {e(st['last_auth_result'] or '')}</span>
-<span>Last accounting</span><span>{e(st['last_acct'] or 'never')}</span></div>
-<p><a class="btn" href="/site/{e(s['id'])}">Manage users</a></p></div>""")
+<span>Last accounting</span><span>{e(st['last_acct'] or 'never')}</span>
+<span>Today</span><span>{tt['sessions']} sessions · {ops.human_bytes(tt['up_bytes'] + tt['down_bytes'])}</span></div>
+<p><a class="btn" href="/site/{e(s['id'])}">Manage users</a> <a class="btn alt" href="/site/{e(s['id'])}/online">Online</a>
+<a class="btn alt" href="/site/{e(s['id'])}/reports">Reports</a></p></div>""")
         top, reqs = "", ""
         if sess["role"] == "platform":
             top = '<p><a class="btn" href="/sites/new">+ Add site</a></p>'
@@ -383,11 +421,15 @@ class App(BaseHTTPRequestHandler):
                          f'<span>RADIUS</span><span>{e(r["radius_alias"])}</span></div><p class="muted">{msg}</p>'
                          f'<form method="post" action="/sites/requests/{int(r["id"])}/cancel"><input type="hidden" name="csrf" value="{e(sess["csrf"])}">'
                          f'<button class="alt">{"Cancel" if pending else "Dismiss"}</button></form></div>')
-        body = (f'<h1>Sites</h1>{top}<div class="cards">' + ("".join(cards) or "<p>No sites assigned to you.</p>") + reqs + "</div>")
+        summary = "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for k, v in [
+            ("online now, all sites", tot["online"]), ("sessions today", tot["sessions"]), ("people / devices today", tot["users"]),
+            ("time online today", ops.human_secs(tot["seconds"])), ("data today", ops.human_bytes(tot["bytes"]))])
+        body = (f'<h1>Sites</h1>{top}<div class="stats">{summary}</div><div class="cards">' + ("".join(cards) or "<p>No sites assigned to you.</p>") + reqs + "</div>")
         self.page("Sites", body, sess)
 
     def site_page(self, sess, site, flash=""):
-        users = core.user_list(site["id"])
+        users = core.user_list(site["id"], ("user", "device"))
+        popts = ops.plan_list(site["id"])
         csrf = e(sess["csrf"])
         sid = e(site["id"])
         rows = []
@@ -397,26 +439,29 @@ class App(BaseHTTPRequestHandler):
             toggle = ("disable", "Disable") if u["status"] == "active" else ("enable", "Enable")
             dev = core.is_device(u["username"])
             reset = ("" if dev else f'<form method="post" action="/site/{sid}/user/{q}/reset"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Reset password</button></form>')
-            rows.append(f"""<tr><td>{un}{' <span class="tag">device</span>' if dev else ''}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
+            sel = "".join(f'<option value="{e(p["name"])}"{" selected" if p["name"] == u["plan"] else ""}>{e(p["label"])}</option>' for p in popts)
+            planform = (f'<form method="post" action="/site/{sid}/user/{q}/plan"><input type="hidden" name="csrf" value="{csrf}">'
+                        f'<select name="plan">{sel}</select> <button class="alt">Set</button></form>')
+            rows.append(f"""<tr><td>{un}{' <span class="tag">device</span>' if dev else ''}</td><td>{planform}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
 <td>{'yes' if u['online'] else '-'}</td><td>{e(u['last_ok'] or '-')}</td><td>{e(u['note'])}</td><td>
 <form method="post" action="/site/{sid}/user/{q}/{toggle[0]}"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">{toggle[1]}</button></form>
 {reset}
 </td></tr>""")
         rsc = (f'<a class="btn alt" href="/site/{sid}/routeros.rsc">Download RouterOS script</a>'
                if sess["role"] == "platform" else "")
-        body = f"""{flash}<h1>{e(site['name'])}</h1>
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "users")}
 <p class="muted">Router {e(site['nas_ip'])} → RADIUS {e(site['radius_alias'])} · one device per account ·
-<a class="btn alt" href="/site/{sid}/import">Bulk import (CSV)</a> {rsc}</p>
+<a class="btn alt" href="/site/{sid}/users.csv">Download users (CSV)</a> {rsc}</p>
 <div class="card" style="margin-bottom:16px"><form method="post" action="/site/{sid}/user/add">
 <input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._@:-]{{1,64}}">
-<input name="note" placeholder="note (optional, no personal data needed)"> <button>Add user</button>
+<input name="note" placeholder="note (optional, no personal data needed)"> <select name="plan">{self.plan_options(site['id'])}</select> <button>Add user</button>
 <span class="muted">A password is generated and shown once.</span></form>
 <form method="post" action="/site/{sid}/user/add" style="margin-top:10px">
 <input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="MAC, e.g. AA:BB:CC:11:22:33" required
  pattern="[0-9A-Fa-f]{{2}}([:-][0-9A-Fa-f]{{2}}){{5}}|[0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}">
 <input name="note" placeholder="device name, e.g. office-printer"> <button>Add device</button>
 <span class="muted">Staff device: gets internet automatically, no login page (needs MAC login on the router). Turn off "private Wi-Fi address" on phones.</span></form></div>
-<table><tr><th>User</th><th>Status</th><th>Online</th><th>Last login</th><th>Note</th><th></th></tr>{''.join(rows) or '<tr><td colspan=6>No users yet.</td></tr>'}</table>"""
+<table><tr><th>User</th><th>Plan</th><th>Status</th><th>Online</th><th>Last login</th><th>Note</th><th></th></tr>{''.join(rows) or '<tr><td colspan=7>No users yet.</td></tr>'}</table>"""
         self.page(site["name"], body, sess)
 
     def site_action(self, sess, site, parts, f):
@@ -426,16 +471,52 @@ class App(BaseHTTPRequestHandler):
         try:
             if parts == ["user", "add"]:
                 u = core.canonical_username(f.get("username", ""))
-                pw = core.user_add(sid, u, None, f.get("note", "").strip())
+                pw = core.user_add(sid, u, None, f.get("note", "").strip(), f.get("plan") or core.STANDARD_PLAN)
                 with core.tx(con):
                     core.audit(con, actor, "device.add" if core.is_device(u) else "user.add", sid, f"user={u}")
                 if core.is_device(u):
                     return self.site_page(sess, site, f'<div class="flash ok">Device <b>{e(u)}</b> added. It signs in automatically by MAC.</div>')
                 return self.site_page(sess, site, self.pw_flash(u, pw, "created"))
+            if parts == ["plans", "save"]:
+                name = ops.plan_save(sid, f.get("name", ""), f.get("label", ""), f.get("rate", ""),
+                                     f.get("daily_minutes") or 0, f.get("validity_hours") or 0)
+                with core.tx(con):
+                    core.audit(con, actor, "plan.save", sid, f"plan={name}")
+                return self.plans_page(sess, site, f'<div class="flash ok">Plan <b>{e(name)}</b> saved. It applies at each user\'s next login.</div>')
+            if len(parts) == 3 and parts[0] == "plans" and parts[2] == "delete":
+                ops.plan_delete(sid, parts[1])
+                with core.tx(con):
+                    core.audit(con, actor, "plan.delete", sid, f"plan={parts[1]}")
+                return self.plans_page(sess, site, '<div class="flash ok">Plan deleted.</div>')
+            if parts == ["vouchers", "make"]:
+                batch, codes = ops.voucher_batch(sid, f.get("plan", ""), f.get("count") or 0, f.get("note", "").strip())
+                with core.tx(con):
+                    core.audit(con, actor, "voucher.batch", sid, f"batch={batch} plan={f.get('plan')} count={len(codes)}")
+                return self.redirect(f"/site/{urllib.parse.quote(sid)}/vouchers/{urllib.parse.quote(batch)}")
+            if len(parts) == 3 and parts[0] == "vouchers" and parts[2] == "disable":
+                n = ops.voucher_batch_disable(sid, urllib.parse.unquote(parts[1]))
+                with core.tx(con):
+                    core.audit(con, actor, "voucher.disable-unused", sid, f"batch={parts[1]} codes={n}")
+                return self.vouchers_page(sess, site, f'<div class="flash ok">{n} unused code(s) disabled.</div>')
             if len(parts) == 3 and parts[0] == "user":
                 u = core.canonical_username(urllib.parse.unquote(parts[1]))
                 core.validate_username(u)
                 act = parts[2]
+                back = "/online" if f.get("back") == "online" else ""
+                if act == "plan":
+                    core.user_set_plan(sid, u, f.get("plan", ""))
+                    with core.tx(con):
+                        core.audit(con, actor, "user.plan", sid, f"user={u} plan={f.get('plan')}")
+                    return self.redirect(f"/site/{urllib.parse.quote(sid)}{back}")
+                if act in ("kick", "suspend"):
+                    if act == "suspend":
+                        core.user_set_status(sid, u, "disabled")
+                    n = ops.request_kick(sid, u, actor)
+                    with core.tx(con):
+                        core.audit(con, actor, f"user.{act}", sid, f"user={u} sessions={n}")
+                    msg = ("suspended and " if act == "suspend" else "") + (
+                        f"{n} session(s) will be disconnected within 2 minutes." if n else "not online.")
+                    return self.online_page(sess, site, f'<div class="flash ok"><b>{e(u)}</b> {msg}</div>')
                 if act in ("disable", "enable"):
                     core.user_set_status(sid, u, "disabled" if act == "disable" else "active")
                     with core.tx(con):
@@ -515,10 +596,13 @@ the router script is then available on the site page.</p></form></div>"""
 <p><b>or paste it</b><br><textarea name="csv" rows="10" style="width:100%;font-family:monospace"
  placeholder="username,password,note&#10;alice,,Room 12&#10;bob,Sunrise2026,Reception">{e(csv_text)}</textarea></p>
 <p><button>Check file</button> <a class="btn alt" href="/site/{sid}">Back</a></p></form>"""
-        body = f"""{flash}<h1>Bulk import · {e(site['name'])}</h1><div class="card">
-<p class="muted">Columns: <code>username,password,note</code> with a header row. Leave password empty to generate one. For staff devices use <code>mac,note</code> (MAC sign-in, no password).
-Usernames: letters, digits, . _ @ - (no spaces). Passwords: 6-64 characters, no spaces. Nothing is imported until you
-confirm, and nothing at all if any row is wrong. Generated passwords are shown once.</p>{form}</div>"""
+        body = f"""{flash}<h1>Bulk import · {e(site['name'])}</h1>{self.tabs(site, "import")}<div class="card">
+<p><a class="btn alt" href="/site/{sid}/users.csv">Download template with all current users</a></p>
+<p class="muted">Columns: <code>username,password,plan,status,note</code> with a header row. <b>New usernames are added;
+existing ones are updated</b> (plan, status active/disabled, note). Password: leave empty to keep the current one
+(new users get a generated one), fill it in to set or change it. Staff devices: put the MAC as username (or use
+<code>mac,note</code>). Plans: see the Plans tab. Nothing is imported until you confirm, and nothing at all if any row
+is wrong. Generated passwords are shown once.</p>{form}</div>"""
         self.page("Bulk import", body, sess)
 
     def import_action(self, sess, site, f):
@@ -529,10 +613,12 @@ confirm, and nothing at all if any row is wrong. Generated passwords are shown o
             rows = core.parse_import_csv(site["id"], text)
         except HubsError as ex:
             return self.import_page(sess, site, f'<div class="flash" style="white-space:pre-wrap">{e(ex)}</div>', text)
-        gen = sum(1 for r in rows if not r["password"])
+        adds = sum(1 for r in rows if r["action"] == "add")
+        gen = sum(1 for r in rows if r["action"] == "add" and not r["password"] and not core.is_device(r["username"]))
         if f.get("step") != "commit":
             return self.import_page(sess, site, csv_text=text, confirm=True,
-                                    summary=f"{len(rows)} valid user(s): {len(rows) - gen} with a password, {gen} to generate. Check and confirm.")
+                                    summary=f"{len(rows)} valid row(s): <b>{adds} new</b>, <b>{len(rows) - adds} update(s)</b> of existing users, "
+                                            f"{gen} password(s) to generate. Check and confirm.")
         generated = core.import_users(site["id"], rows)
         con = self.db()
         with core.tx(con):
@@ -543,7 +629,7 @@ confirm, and nothing at all if any row is wrong. Generated passwords are shown o
             lines = "username,password\n" + "".join(f"{u},{p}\n" for u, p in generated)
             out = (f'<p><b>Generated passwords (shown once; copy them now and hand them over privately):</b></p>'
                    f'<textarea readonly rows="{min(20, len(generated) + 2)}" style="width:100%;font-family:monospace">{e(lines)}</textarea>')
-        flash = f'<div class="flash ok">Imported {len(rows)} user(s).{out}</div>'
+        flash = f'<div class="flash ok">Imported {adds} new and updated {len(rows) - adds} existing user(s).{out}</div>'
         return self.site_page(sess, site, flash)
 
     # ------------------------------------------------------------------ admins (platform)
@@ -608,6 +694,143 @@ the portal. A Hubs password is also generated (shown once) as a fallback login.<
             return self.admins_page(sess, f'<div class="flash">{e(ex)}</div>')
         finally:
             con.close()
+
+    # ------------------------------------------------------------------ site tabs: online, plans, vouchers, reports
+    def tabs(self, site, on):
+        sid = e(site["id"])
+        items = [("users", "Users", ""), ("online", "Online now", "/online"), ("plans", "Plans", "/plans"),
+                 ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"), ("import", "Bulk import", "/import")]
+        return '<nav class="tabs">' + "".join(
+            f'<a class="{"on" if k == on else ""}" href="/site/{sid}{path}">{label}</a>' for k, label, path in items) + "</nav>"
+
+    @staticmethod
+    def days(qs):
+        try:
+            return max(1, min(366, int(qs.get("days", "7"))))
+        except ValueError:
+            return 7
+
+    def csv_download(self, sess, site, action, text, filename):
+        con = self.db()
+        with core.tx(con):
+            core.audit(con, f"web:{sess['user']}", action, site["id"])
+        con.close()
+        self.send(200, "﻿" + text, "text/csv; charset=utf-8", {"Content-Disposition": f'attachment; filename="{filename}"'})
+
+    def plan_options(self, site_id, selected=""):
+        return "".join(f'<option value="{e(p["name"])}"{" selected" if p["name"] == selected else ""}>{e(p["label"])}</option>'
+                       for p in ops.plan_list(site_id))
+
+    def online_page(self, sess, site, flash=""):
+        sid, csrf = e(site["id"]), e(sess["csrf"])
+        rows = []
+        for r in ops.online(site["id"]):
+            q = urllib.parse.quote(r["username"], safe="")
+            kind = f' <span class="tag">{e(r["kind"])}</span>' if r["kind"] in ("device", "voucher") else ""
+            status = '' if r["status"] != "disabled" else ' <span class="tag off">suspended</span>'
+            rows.append(f"""<tr><td><b>{e(r['username'])}</b>{kind}{status}<br><span class="muted">{e(r['note'])}</span></td>
+<td>{e(r['mac'])}<br><span class="muted">{e(r['ip'])}</span></td><td>{e(r['plan'])}</td>
+<td class="num">{ops.human_secs(r['seconds'])}</td><td class="num">{ops.human_bytes(r['down_bytes'])}</td><td class="num">{ops.human_bytes(r['up_bytes'])}</td>
+<td><form method="post" action="/site/{sid}/user/{q}/kick"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Disconnect</button></form>
+<form method="post" action="/site/{sid}/user/{q}/suspend"><input type="hidden" name="csrf" value="{csrf}"><button>Suspend</button></form></td></tr>""")
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "online")}
+<p class="muted">Devices online now (from the router's accounting, updated every few minutes). <b>Disconnect</b> ends the
+session (they can log in again); <b>Suspend</b> also disables the account. Re-enable on the Users tab.</p>
+<table><tr><th>User</th><th>Device (MAC / IP)</th><th>Plan</th><th class="num">Time</th><th class="num">Down</th><th class="num">Up</th><th></th></tr>
+{''.join(rows) or '<tr><td colspan=7>Nobody online.</td></tr>'}</table>"""
+        self.page(f"{site['name']} · online", body, sess)
+
+    def plans_page(self, sess, site, flash=""):
+        sid, csrf = e(site["id"]), e(sess["csrf"])
+        rows = []
+        for pl in ops.plan_list(site["id"]):
+            n = e(pl["name"])
+            dele = ("" if pl["name"] == core.STANDARD_PLAN or pl["users"] else
+                    f'<form method="post" action="/site/{sid}/plans/{n}/delete"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Delete</button></form>')
+            rows.append(f"""<tr><td><b>{e(pl['label'])}</b><br><span class="muted">{n}</span></td><td>{e(ops.plan_describe(pl))}</td>
+<td class="num">{pl['users']}</td><td>{dele}</td></tr>""")
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "plans")}
+<table class="mb"><tr><th>Plan</th><th>Limits</th><th class="num">Accounts</th><th></th></tr>{''.join(rows)}</table>
+<div class="card"><h2>Add or change a plan</h2>
+<form method="post" action="/site/{sid}/plans/save" class="row"><input type="hidden" name="csrf" value="{csrf}">
+<input name="name" placeholder="id, e.g. guest-30m" required>
+<input name="label" placeholder="name, e.g. Guest 30 min">
+<input name="rate" placeholder="speed up/down, e.g. 512k/512k" pattern="[0-9]{{1,6}}[kM]/[0-9]{{1,6}}[kM]">
+<input name="daily_minutes" type="number" min="0" max="1440" placeholder="minutes per day (0 = no limit)">
+<input name="validity_hours" type="number" min="0" max="8760" placeholder="valid hours after first login (0 = no expiry)">
+<button>Save plan</button></form>
+<p class="muted">Same id = change that plan. Speed is upload/download (k = kbit/s, M = Mbit/s). Minutes per day reset at
+midnight. "Valid hours" counts from the first login (use 24 for a day pass). Changes apply from each user's next login.</p></div>"""
+        self.page(f"{site['name']} · plans", body, sess)
+
+    def vouchers_page(self, sess, site, flash=""):
+        sid, csrf = e(site["id"]), e(sess["csrf"])
+        rows = []
+        for b in ops.voucher_batches(site["id"]):
+            bq = urllib.parse.quote(b["batch"], safe="")
+            rows.append(f"""<tr><td><a href="/site/{sid}/vouchers/{bq}"><b>{e(b['batch'])}</b></a><br><span class="muted">{e(b['note'])}</span></td>
+<td>{e(b['plan'])}</td><td class="num">{b['total']}</td><td class="num">{b['used']}</td><td class="num">{b['disabled']}</td>
+<td><a class="btn alt" href="/site/{sid}/vouchers/{bq}">Print</a>
+<form method="post" action="/site/{sid}/vouchers/{bq}/disable"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Disable unused</button></form></td></tr>""")
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "vouchers")}
+<div class="card mb"><h2>Make voucher codes</h2>
+<form method="post" action="/site/{sid}/vouchers/make" class="row"><input type="hidden" name="csrf" value="{csrf}">
+<select name="plan">{self.plan_options(site['id'])}</select>
+<input name="count" type="number" min="1" max="500" value="20" required>
+<input name="note" placeholder="note, e.g. reception December"><button>Make codes</button></form>
+<p class="muted">Each code works on one device at a time and follows its plan (e.g. a plan with 24 valid hours = a day
+pass from the first login). On the login page the code is typed as both username and password.</p></div>
+<table><tr><th>Batch</th><th>Plan</th><th class="num">Codes</th><th class="num">Used</th><th class="num">Disabled</th><th></th></tr>
+{''.join(rows) or '<tr><td colspan=6>No vouchers yet.</td></tr>'}</table>"""
+        self.page(f"{site['name']} · vouchers", body, sess)
+
+    def voucher_print(self, sess, site, batch):
+        codes = ops.voucher_codes(site["id"], batch)
+        if not codes:
+            return self.page("Not found", "<p>Not found.</p>", sess, 404)
+        plans = {p["name"]: p for p in ops.plan_list(site["id"])}
+        con = self.db()
+        with core.tx(con):
+            core.audit(con, f"web:{sess['user']}", "voucher.view", site["id"], f"batch={batch}")
+        con.close()
+        cards = "".join(
+            f'<div class="voucher"><span>{e(site["name"])} Wi-Fi</span><b>{e(c["code"])}</b>'
+            f'<span>{e(plans.get(c["plan"], {}).get("label", c["plan"]))}{" · USED" if c["first_use"] else ""}'
+            f'{" · DISABLED" if c["status"] == "disabled" else ""}</span></div>' for c in codes)
+        body = f"""<div class="noprint"><h1>{e(site['name'])} · vouchers {e(batch)}</h1>
+<p><a class="btn alt" href="/site/{e(site['id'])}/vouchers">Back</a> <span class="muted">Use your browser's Print (Ctrl+P) to print or save as PDF.</span></p></div>
+<div class="vgrid">{cards}</div>"""
+        self.page(f"Vouchers {batch}", body, sess)
+
+    def reports_page(self, sess, site, qs):
+        sid = e(site["id"])
+        days, start, end = self.days(qs), qs.get("start", ""), qs.get("end", "")
+        r = ops.usage_summary(site["id"], days, start, end)
+        t, a, lg = r["totals"], r["accounts"], r["logins"]
+        period = f"{start or '…'} to {end or 'today'}" if (start or end) else f"last {days} day(s)"
+        q = urllib.parse.urlencode({k: v for k, v in (("days", days), ("start", start), ("end", end)) if v})
+        stats = "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for k, v in [
+            ("online now", r["online"]), ("sessions", t["sessions"]), ("people / devices", t["users"]),
+            ("time online", ops.human_secs(t["seconds"])), ("downloaded", ops.human_bytes(t["down_bytes"])),
+            ("uploaded", ops.human_bytes(t["up_bytes"])), ("logins ok / refused", f"{lg['accepted'] or 0} / {lg['rejected'] or 0}"),
+            ("accounts", f"{a['users'] or 0} users · {a['devices'] or 0} devices · {a['vouchers'] or 0} codes")])
+        daily = "".join(f"<tr><td>{e(d['day'])}</td><td class='num'>{d['sessions']}</td><td class='num'>{d['users']}</td>"
+                        f"<td class='num'>{ops.human_secs(d['seconds'])}</td><td class='num'>{ops.human_bytes(d['bytes'])}</td></tr>" for d in r["daily"])
+        top = "".join(f"<tr><td>{e(u['username'])}</td><td class='num'>{u['sessions']}</td><td class='num'>{ops.human_secs(u['seconds'])}</td>"
+                      f"<td class='num'>{ops.human_bytes(u['bytes'])}</td></tr>" for u in r["top"])
+        body = f"""<h1>{e(site['name'])}</h1>{self.tabs(site, "reports")}
+<form method="get" action="/site/{sid}/reports" class="row mb">
+<select name="days">{''.join(f'<option value="{d}"{" selected" if d == days and not (start or end) else ""}>Last {d} days</option>' for d in (1, 7, 30, 90))}</select>
+<button class="alt">Show</button> <span class="muted">or from</span> <input type="date" name="start" value="{e(start)}">
+<span class="muted">to</span> <input type="date" name="end" value="{e(end)}"> <button class="alt">Show period</button>
+<a class="btn" href="/site/{sid}/sessions.csv?{e(q)}">Download sessions (CSV)</a></form>
+<p class="muted">Period: {e(period)}. Times are Dar es Salaam time.</p>
+<div class="stats">{stats}</div>
+<h2>Per day</h2><table class="mb"><tr><th>Day</th><th class="num">Sessions</th><th class="num">Users</th><th class="num">Time</th><th class="num">Data</th></tr>
+{daily or '<tr><td colspan=5>No sessions in this period.</td></tr>'}</table>
+<h2>Top users by data</h2><table><tr><th>User</th><th class="num">Sessions</th><th class="num">Time</th><th class="num">Data</th></tr>
+{top or '<tr><td colspan=4>No sessions in this period.</td></tr>'}</table>"""
+        self.page(f"{site['name']} · reports", body, sess)
 
     def routeros(self, sess, site):
         p = core.site_dir(site["id"]) / "routeros" / f"{site['id']}.rsc"

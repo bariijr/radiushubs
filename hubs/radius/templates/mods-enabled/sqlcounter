@@ -1,0 +1,27 @@
+# Plan limits, read live from the site DB (radgroupcheck via the plan's group).
+# Times in radacct are epoch seconds. "daily" resets at local midnight: the
+# container runs with TZ=Africa/Dar_es_Salaam.
+
+# Max-Daily-Session (seconds): online time allowed per calendar day.
+sqlcounter dailycounter {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Daily-Session-Time
+	check_name = Max-Daily-Session
+	reply_name = Session-Timeout
+	key = User-Name
+	reset = daily
+	query = "SELECT IFNULL(SUM(IFNULL(acctsessiontime,0) - MAX(%%b - acctstarttime, 0)), 0) FROM radacct WHERE username = '%{${key}}' AND acctstarttime + IFNULL(acctsessiontime,0) > %%b"
+}
+
+# Expire-After (seconds): account/voucher valid for this long after its first login.
+sqlcounter expire_on_login {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Expire-After-Initial-Login
+	check_name = Expire-After
+	reply_name = Session-Timeout
+	key = User-Name
+	reset = never
+	query = "SELECT IFNULL(%l - MIN(acctstarttime), 0) FROM radacct WHERE username = '%{${key}}'"
+}

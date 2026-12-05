@@ -33,6 +33,9 @@ server hubs {
 		if (notfound) {
 			reject
 		}
+		# Plan limits: daily minutes and validity after first login (no-ops when the plan has none).
+		dailycounter
+		expire_on_login
 		pap
 	}
 

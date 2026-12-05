@@ -83,6 +83,14 @@ def render(site, cfg: dict, secret: str) -> str:
 #   Test from the admin PC: handshake (wg-easy UI) -> ping {nas} -> TCP {nas}:8291.
 
 # ---------------------------------------------------------------------
+# 2b. DISCONNECT FROM THE WEBSITE (Hubs "Disconnect"/"Suspend" acts at once).
+#     Lets Hubs send RADIUS Disconnect-Request (UDP 3799) from {alias} only.
+# ---------------------------------------------------------------------
+# /radius incoming set accept=yes port=3799
+# /ip firewall filter add chain=input protocol=udp dst-port=3799 src-address={alias} action=accept comment="{tag}: Hubs disconnect" place-before=<N>
+#   <N> = first input DROP rule that would match traffic from the tunnel.
+
+# ---------------------------------------------------------------------
 # 3. PILOT CUTOVER (onsite tester present, Safe Mode on).
 #    While the Hubs row is enabled and the local row disabled, ONLY users that
 #    exist in Hubs can log in. Import the site's users first or do this in a
