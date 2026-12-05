@@ -37,6 +37,9 @@ PORT = int(os.environ.get("HUBS_ADMIN_PORT", "8080"))
 # for usernames that also exist as enabled Hubs admins (roles/scope stay in Hubs).
 PORTAL_SECRET = os.environ.get("HUBS_PORTAL_SECRET", "")
 PORTAL_URL = os.environ.get("HUBS_PORTAL_URL", "https://apps.insider.co.tz")
+# Public host names the browser uses (Origin check). NPM sends Host = the upstream
+# container name, so the request's own Host alone is not enough behind the proxy.
+PUBLIC_HOSTS = {h.strip().lower() for h in os.environ.get("HUBS_PUBLIC_HOSTS", "hubs.insider.co.tz").split(",") if h.strip()}
 
 _ip_hits: dict[str, list[float]] = {}
 _ip_lock = threading.Lock()
@@ -216,8 +219,9 @@ class App(BaseHTTPRequestHandler):
     def check_csrf(self, sess, f) -> bool:
         origin = self.headers.get("Origin")
         if origin:
-            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")
-            if urllib.parse.urlparse(origin).netloc != host:
+            got = urllib.parse.urlparse(origin).netloc.lower()
+            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")).lower()
+            if got != host and got not in PUBLIC_HOSTS:
                 return False
         return secrets.compare_digest(f.get("csrf", ""), sess["csrf"])
 

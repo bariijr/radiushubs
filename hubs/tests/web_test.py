@@ -31,7 +31,7 @@ class Client:
             body = urllib.parse.urlencode(form)
             h["Content-Type"] = "application/x-www-form-urlencoded"
             if origin:
-                h["Origin"] = f"https://{host}"
+                h["Origin"] = origin if isinstance(origin, str) else f"https://{host}"
         c.request(method, path, body=body, headers=h)
         r = c.getresponse()
         data = r.read().decode()
@@ -133,6 +133,12 @@ s, d, _ = sa.req("POST", "/site/site-2/user/add", {"username": "webuser"})
 check("POST without CSRF token refused", s == 403)
 s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": "forged", "username": "webuser"})
 check("POST with wrong CSRF token refused", s == 403)
+s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "x"}, origin="https://evil.example")
+check("POST from a foreign Origin refused", s == 403)
+# Behind NPM the app sees Host = container name but Origin = the public name.
+s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "npmuser", "note": "via proxy"},
+                 origin="https://hubs.insider.co.tz")
+check("POST with public Origin + container Host accepted (NPM)", s == 200 and "npmuser" in d)
 c2 = Client(); c2.cookie = sa.cookie
 s, d, _ = sa.req("POST", "/site/site-2/user/add", {"csrf": tok, "username": "webuser", "note": "web test"})
 m = re.search(r'<span class="pw">([^<]+)</span>', d)
