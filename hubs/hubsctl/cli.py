@@ -601,7 +601,8 @@ def cmd_prune(a):
         n1, n2 = core.prune(s["id"], a.postauth_days, a.acct_days)
         with core.tx(con):
             core.audit(con, ACTOR, "prune", s["id"], f"postauth={n1} acct={n2}")
-        out(f"{s['id']}: removed {n1} post-auth and {n2} closed accounting rows")
+        n3 = ops.prune_registrations(s["id"])
+        out(f"{s['id']}: removed {n1} post-auth and {n2} closed accounting rows, {n3} old registration request(s)")
 
 
 def _container_exists(name: str) -> bool:

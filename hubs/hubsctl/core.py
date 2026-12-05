@@ -293,6 +293,13 @@ CREATE TABLE IF NOT EXISTS hubs_kicks (id INTEGER PRIMARY KEY AUTOINCREMENT, use
   acctsessionid TEXT NOT NULL DEFAULT '', framedip TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL,
   created_at INTEGER NOT NULL, done_at INTEGER, result TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS acct_start ON radacct(acctstarttime);
+CREATE TABLE IF NOT EXISTS hubs_branding (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hubs_registrations (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL, phone TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', mac TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','collected','rejected')),
+  username TEXT NOT NULL DEFAULT '', pw_once TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS reg_status ON hubs_registrations(status);
 """
 
 # Columns added after the first release (ALTER TABLE on existing site databases).

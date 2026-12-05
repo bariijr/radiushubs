@@ -29,7 +29,7 @@ if [ "${1:-}" = cleanup ]; then cleanup; echo cleaned; exit 0; fi
 mkdir -p "$(dirname "$HUBS_VAR")"
 cat > "$CFG" <<'EOF'
 {"settings":{"project":"hubstest","vpn_container":"hubstest_vpnsim","vpn_cidr":"10.98.0.0/24","net_name":"hubstest-radius",
-  "net_subnet":"172.31.251.0/24","vpn_gw_ip":"172.31.251.2","vpn_iface":"eth0","admin_network":"hubstest-admin","peer_check":"0"},
+  "net_subnet":"172.31.251.0/24","vpn_gw_ip":"172.31.251.2","vpn_iface":"eth0","admin_network":"hubstest-admin","peer_check":"0","admin_image":"hubs-admin:test"},
  "sites":[{"id":"am-electrical","name":"AM Electrical (test)","nas_ip":"10.98.0.13","radius_alias":"10.98.0.101","admin_peers":["10.98.0.4"]},
           {"id":"site-2","name":"Site 2 (test)","nas_ip":"10.98.0.14","radius_alias":"10.98.0.102"}]}
 EOF
@@ -237,24 +237,30 @@ echo "$PAPW" | "$HUBS/hubs" admin add hubsplat --role platform --password-stdin 
 echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --password-stdin >/dev/null
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
 "$HUBS/hubs" user delete site-2 npmuser >/dev/null 2>&1
+"$HUBS/hubs" user delete site-2 guestreg1 >/dev/null 2>&1
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM hubs_registrations'); c.commit()" "$HUBS_VAR/sites/site-2/db/radius.db" 2>/dev/null || true
 "$HUBS/hubs" user delete site-2 02:AA:BB:CC:DD:02 >/dev/null 2>&1
-docker image inspect hubs-admin:1 >/dev/null 2>&1 || docker build -q -t hubs-admin:1 -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null
+# Tests use their own image tag, rebuilt from the working tree each run; the live hubs-admin:1 is never touched.
+docker build -q -t hubs-admin:test -f "$HUBS/admin/Dockerfile" "$HUBS" >/dev/null || bad "build test admin image"
 PSEC=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 24)
 ( umask 077; printf 'HUBS_PORTAL_SECRET=%s\n' "$PSEC" > "$HUBS_VAR/admin.env" )
 "$HUBS/hubs" up --with-admin >/dev/null 2>&1 || bad "admin up"
 docker compose -f "$HUBS_VAR/compose.yml" --project-directory "$HUBS_VAR" up -d --force-recreate admin >/dev/null 2>&1
 for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)" 2>/dev/null && break; sleep 1; done
 : > "$TD/webpw"; chmod 600 "$TD/webpw"
-docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
+docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:test \
   /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC"
 WR=$?; [ $WR = 0 ] && ok "web suite" || bad "web suite"
 WPW=$(cat "$TD/webpw")
+read -r REGU REGOLD REGNEW < "$TD/webpw.reg" 2>/dev/null; rm -f "$TD/webpw.reg"
+check "self-registered guest logs in with the changed password" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap "$REGU" "$REGNEW")")" = ACCEPT
+check "the old password no longer works" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap "$REGU" "$REGOLD")")" = REJECT
 echo "== reconcile activates the site requested in the web UI"
 "$HUBS/hubs" reconcile || bad "reconcile"
 check "site-3 container running" bash -c "docker ps --format '{{.Names}}' | grep -qx hubstest_radius_site_3"
 check "site-3 request marked done" bash -c "'$HUBS/hubs' site list | grep -q '^site-3 .*container'"
 for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)" 2>/dev/null && break; sleep 1; done
-docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:1 \
+docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:test \
   /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC" 2
 [ $? = 0 ] && ok "web suite phase 2" || bad "web suite phase 2"
 W3=$(cat "$TD/webpw"); rm -f "$TD/webpw" "$TD/webpw.s3"

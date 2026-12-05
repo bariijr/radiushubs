@@ -13,11 +13,14 @@ The pilot deliberately leaves out billing, payments, SMS, Redis and vouchers. Th
 5. [Command reference](#command-reference)
 6. [Admin website, NPM and the portal tile](#admin-website-npm-and-the-portal-tile)
 7. [RouterOS script](#routeros-script)
-8. [One session per account](#one-session-per-account)
-9. [Data, backup, restore, retention, upgrades](#data-backup-restore-retention-upgrades)
-10. [Routing prerequisites and other VPN layouts](#routing-prerequisites-and-other-vpn-layouts)
-11. [Troubleshooting](#troubleshooting)
-12. [Tests](#tests)
+8. [Staff devices: MAC sign-in](#staff-devices-mac-sign-in)
+9. [Plans, vouchers, monitoring and reports](#plans-vouchers-monitoring-and-reports)
+10. [Branded login page, self-registration, password change](#branded-login-page-self-registration-password-change)
+11. [One session per account](#one-session-per-account)
+12. [Data, backup, restore, retention, upgrades](#data-backup-restore-retention-upgrades)
+13. [Routing prerequisites and other VPN layouts](#routing-prerequisites-and-other-vpn-layouts)
+14. [Troubleshooting](#troubleshooting)
+15. [Tests](#tests)
 
 ---
 
@@ -261,6 +264,37 @@ totals across all sites.
 **Export / re-import**: *Download users (CSV)* (or `./hubs export SITE FILE`) gives every user and device as
 `username,password,plan,status,note` with passwords blank. Edit and upload it on *Bulk import*: new usernames
 are added, existing ones updated; a blank password keeps the current one.
+
+## Branded login page, self-registration, password change
+
+**Login page tab** (per site): logo (PNG/JPEG/SVG, max 150 KB; SVGs with scripts are refused), title,
+welcome text, two colours, footer, and switches for the "Have a code?" box, the **Register** link and the
+**Change password** link. Hubs generates the router's HotSpot files (`login.html`, `status.html`,
+`alogin.html`, `logout.html`, `error.html`, `md5.js`, `hubs-logo.*`). The tab shows RouterOS commands that
+`/tool fetch` them into the HotSpot folder (default `flash/hotspot`) and add a walled-garden entry for
+`hubs.insider.co.tz`. Re-run them after every branding change. Undo: `/ip hotspot reset-html hotspot1`.
+The login page still signs in with HTTP-CHAP (the password is hashed in the browser).
+
+**Public pages** live under `https://hubs.insider.co.tz/p/<site>/` and need no admin login:
+
+| Path | What |
+|---|---|
+| `/p/<site>/register` | guest asks for access: name, phone (normalised to 255…), optional note, consent; device MAC comes from the HotSpot link |
+| `/p/<site>/r/<token>` | the guest's waiting page; refreshes every 15 s and shows the login **once** after approval |
+| `/p/<site>/password` | a Wi-Fi user changes their own password (normal accounts only; not devices or codes) |
+| `/p/<site>/hotspot/<file>` | the files the router downloads |
+
+NPM must serve `/p/` **without** the portal gate (see the `location ^~ /p/` block in the host's Advanced
+config, which also blanks every `X-Portal-*` header). The public code never reads the admin session or
+portal headers. Forms carry a signed 2-hour token (key `var/control/web.key`) and an Origin check.
+Limits: 30 registrations per site per 10 min, 50 pending per site, one pending request per phone;
+password change locks an account after 5 wrong attempts for 15 min (60 attempts per site per 15 min).
+Limits are per site and account, not per IP: every guest of a site shares the site's public IP.
+
+**Registrations tab**: approve (choose username, default the local phone number `07…`, and plan) or reject
+(optional reason shown to the guest). Only a hash of the guest's link token is stored. The generated
+password is shown to the admin and kept until the guest's page shows it once (cleared after 7 days if never
+collected). `./hubs prune` deletes decided requests (names and phones) after 90 days.
 
 ## One session per account
 

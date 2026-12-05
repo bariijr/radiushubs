@@ -7,12 +7,15 @@ sqlcounter modules shipped in the RADIUS templates.
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
+import re
 import secrets
 import time
 
-from .core import (HubsError, PLAN_RE, RATE_RE, STANDARD_PLAN, _insert_user, canonical_username, now,
-                   refresh_site_policy, site_db, tx)
+from .core import (MAC_RE, HubsError, PLAN_RE, RATE_RE, STANDARD_PLAN, _insert_user, _set_password, canonical_username,
+                   now, refresh_site_policy, site_db, tx, user_add, validate_user_password)
 
 # --------------------------------------------------------------------------- plans
 
@@ -278,3 +281,149 @@ def human_secs(s: int) -> str:
     return f"{h}h {m:02d}m" if h else f"{m}m"
 
 
+
+
+# --------------------------------------------------------------------------- self-registration
+
+PHONE_RE = re.compile(r"^\+?[0-9][0-9 ()-]{7,18}$")
+NAME_RE = re.compile(r"^[^\x00-\x1f<>]{2,60}$")
+MAX_PENDING = 50
+
+
+def normalize_phone(raw: str) -> str:
+    """'+255 712 345 678', '0712345678', '255712345678' -> '255712345678' (Tanzania default)."""
+    raw = (raw or "").strip()
+    if not PHONE_RE.match(raw):
+        raise HubsError("enter a valid phone number, e.g. 0712 345 678")
+    d = re.sub(r"\D", "", raw)
+    if d.startswith("0") and len(d) == 10:
+        d = "255" + d[1:]
+    if not 9 <= len(d) <= 15:
+        raise HubsError("enter a valid phone number, e.g. 0712 345 678")
+    return d
+
+
+def suggest_username(phone: str) -> str:
+    return "0" + phone[3:] if phone.startswith("255") and len(phone) == 12 else phone
+
+
+def register(site_id: str, name: str, phone: str, note: str = "", mac: str = "") -> str:
+    """Store a pending request. Returns the secret status token (only its hash is stored)."""
+    name = (name or "").strip()
+    if not NAME_RE.match(name):
+        raise HubsError("enter your name (2-60 characters)")
+    phone = normalize_phone(phone)
+    note = re.sub(r"[\x00-\x1f<>]", "", note or "").strip()[:100]
+    mac = canonical_username(mac) if mac else ""
+    if mac and not MAC_RE.match(mac):
+        mac = ""
+    token = secrets.token_urlsafe(24)
+    con = site_db(site_id)
+    with tx(con):
+        if con.execute("SELECT COUNT(*) FROM hubs_registrations WHERE status='pending'").fetchone()[0] >= MAX_PENDING:
+            raise HubsError("registration is busy right now; please ask the reception")
+        if con.execute("SELECT 1 FROM hubs_registrations WHERE phone=? AND status='pending'", (phone,)).fetchone():
+            raise HubsError("this phone number already has a request waiting for approval")
+        con.execute("""INSERT INTO hubs_registrations(token_hash,name,phone,note,mac,created_at) VALUES(?,?,?,?,?,?)""",
+                    (_th(token), name, phone, note, mac, now()))
+    con.close()
+    return token
+
+
+def _th(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def registration_status(site_id: str, token: str) -> dict | None:
+    """For the guest's waiting page. Returns credentials exactly once after approval."""
+    con = site_db(site_id)
+    try:
+        with tx(con):
+            r = con.execute("SELECT * FROM hubs_registrations WHERE token_hash=?", (_th(token or ""),)).fetchone()
+            if r and r["status"] == "approved" and r["pw_once"]:
+                con.execute("UPDATE hubs_registrations SET status='collected', pw_once='' WHERE id=?", (r["id"],))
+    finally:
+        con.close()
+    return dict(r) if r else None
+
+
+def registrations(site_id: str, status: str | None = "pending", limit: int = 200) -> list[dict]:
+    con = site_db(site_id)
+    if status:
+        rows = con.execute("SELECT * FROM hubs_registrations WHERE status=? ORDER BY id DESC LIMIT ?", (status, limit))
+    else:
+        rows = con.execute("SELECT * FROM hubs_registrations WHERE status!='pending' ORDER BY id DESC LIMIT ?", (limit,))
+    out = [dict(r) for r in rows]
+    con.close()
+    return out
+
+
+def pending_count(site_id: str) -> int:
+    try:
+        con = site_db(site_id)
+    except HubsError:
+        return 0
+    n = con.execute("SELECT COUNT(*) FROM hubs_registrations WHERE status='pending'").fetchone()[0]
+    con.close()
+    return n
+
+
+def approve(site_id: str, reg_id: int, username: str, plan: str, actor: str) -> tuple[str, str]:
+    """Create the Wi-Fi account. The password is kept until the guest's page shows it once."""
+    con = site_db(site_id)
+    r = con.execute("SELECT * FROM hubs_registrations WHERE id=?", (reg_id,)).fetchone()
+    con.close()
+    if not r or r["status"] != "pending":
+        raise HubsError("this request is no longer pending")
+    username = canonical_username(username or suggest_username(r["phone"]))
+    if MAC_RE.match(username):
+        raise HubsError("choose a username, not a MAC address")
+    pw = user_add(site_id, username, None, f"{r['name']} · {r['phone']} (self-registered)"[:200], plan)
+    con = site_db(site_id)
+    with tx(con):
+        con.execute("""UPDATE hubs_registrations SET status='approved', username=?, pw_once=?, decided_at=?, decided_by=?
+                       WHERE id=?""", (username, pw, now(), actor, reg_id))
+    con.close()
+    return username, pw
+
+
+def reject(site_id: str, reg_id: int, reason: str, actor: str) -> None:
+    con = site_db(site_id)
+    with tx(con):
+        n = con.execute("""UPDATE hubs_registrations SET status='rejected', reason=?, decided_at=?, decided_by=?
+                           WHERE id=? AND status='pending'""", ((reason or "").strip()[:120], now(), actor, reg_id)).rowcount
+    con.close()
+    if not n:
+        raise HubsError("this request is no longer pending")
+
+
+def prune_registrations(site_id: str, days: int = 90) -> int:
+    """Personal data retention: drop decided requests older than `days`; clear uncollected passwords after 7 days."""
+    con = site_db(site_id)
+    with tx(con):
+        n = con.execute("DELETE FROM hubs_registrations WHERE status!='pending' AND decided_at < ?", (now() - days * DAY,)).rowcount
+        con.execute("UPDATE hubs_registrations SET pw_once='' WHERE pw_once!='' AND decided_at < ?", (now() - 7 * DAY,))
+    con.close()
+    return n
+
+
+# --------------------------------------------------------------------------- self-service password change
+
+
+def change_password(site_id: str, username: str, current: str, new: str) -> None:
+    """Wi-Fi user changes their own password. Only normal user accounts (not devices or codes)."""
+    username = (username or "").strip()
+    validate_user_password(new or "")
+    if new == current:
+        raise HubsError("the new password must be different")
+    con = site_db(site_id)
+    with tx(con):
+        u = con.execute("SELECT kind, status FROM hubs_users WHERE username=?", (username,)).fetchone()
+        pw = con.execute("SELECT value FROM radcheck WHERE username=? AND attribute='Cleartext-Password'", (username,)).fetchone()
+        ok = bool(u and pw and u["kind"] == "user" and u["status"] == "active"
+                  and hmac.compare_digest((pw[0] or "").encode(), (current or "").encode()))
+        if not ok:
+            raise HubsError("username or current password is wrong")
+        _set_password(con, username, new)
+        con.execute("UPDATE hubs_users SET updated_at=? WHERE username=?", (now(), username))
+    con.close()

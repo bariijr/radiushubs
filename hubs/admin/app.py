@@ -23,7 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from hubsctl import core, ops  # noqa: E402
+from hubsctl import core, hotspot, ops  # noqa: E402
+from public import PublicMixin  # noqa: E402
 from hubsctl.core import HubsError  # noqa: E402
 
 SECURE = os.environ.get("HUBS_COOKIE_SECURE", "1") == "1"
@@ -98,11 +99,12 @@ input[type=checkbox]{padding:0}textarea{border:1px solid #d4d4d8;border-radius:1
 .stat span{color:var(--muted);font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
 .vgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.voucher{border:1px dashed #a1a1aa;border-radius:12px;padding:12px;text-align:center;background:#fff;break-inside:avoid}
 .voucher b{display:block;font-family:ui-monospace,monospace;font-size:20px;letter-spacing:2px;margin:6px 0}.voucher span{font-size:12px;color:var(--muted)}
+textarea.code{width:100%;font-family:ui-monospace,monospace;font-size:12px}.logo-prev{max-height:80px;max-width:220px}
 @media print{header,.noprint,.tabs{display:none}main{margin:0;max-width:none}body{background:#fff}}
 """
 
 
-class App(BaseHTTPRequestHandler):
+class App(PublicMixin, BaseHTTPRequestHandler):
     server_version = "hubs-admin"
     sys_version = ""
 
@@ -122,8 +124,10 @@ class App(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")  # no-referrer makes browsers send Origin: null on POST
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-        for k, v in (headers or {}).items():
+        headers = dict(headers or {})
+        self.send_header("Content-Security-Policy", headers.pop("Content-Security-Policy", None) or
+                         "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -143,6 +147,7 @@ class App(BaseHTTPRequestHandler):
         raw = self.rfile.read(n)
         ctype = self.headers.get("Content-Type", "")
         multi: dict[str, list[str]] = {}
+        self.files: dict[str, bytes] = {}
         if ctype.startswith("multipart/form-data"):
             from email import policy
             from email.parser import BytesParser
@@ -152,6 +157,8 @@ class App(BaseHTTPRequestHandler):
                 name = part.get_param("name", header="content-disposition")
                 if name:
                     data = part.get_payload(decode=True) or b""
+                    if part.get_filename() is not None and data:
+                        self.files.setdefault(name, data)
                     multi.setdefault(name, []).append(data.decode("utf-8-sig", "replace"))
         else:
             multi = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
@@ -256,6 +263,8 @@ class App(BaseHTTPRequestHandler):
                 return self.send(200, "ok", "text/plain")
             if path == "/app.css":
                 return self.send(200, CSS, "text/css")
+            if path.startswith("/p/"):  # public pages: never the admin session or portal headers
+                return self.pub_get(path, dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query)))
             sess = self.session()
             if sess and self.portal_user() and self.portal_user() != sess["user"]:
                 sess = None  # portal user changed: do not keep the other admin's session
@@ -285,6 +294,10 @@ class App(BaseHTTPRequestHandler):
                 qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
                 if len(parts) == 3 and parts[2] == "online":
                     return self.online_page(sess, site)
+                if len(parts) == 3 and parts[2] == "registrations":
+                    return self.registrations_page(sess, site)
+                if len(parts) == 3 and parts[2] == "branding":
+                    return self.branding_page(sess, site)
                 if len(parts) == 3 and parts[2] == "plans":
                     return self.plans_page(sess, site)
                 if len(parts) == 3 and parts[2] == "vouchers":
@@ -304,11 +317,16 @@ class App(BaseHTTPRequestHandler):
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
         except HubsError as ex:
             return self.page("Error", f'<div class="flash">{e(ex)}</div>', None, 400)
+        except Exception as ex:  # noqa: BLE001 - never drop the connection; log the type only (values may hold secrets)
+            sys.stderr.write(f"internal error on GET: {type(ex).__name__}\n")
+            return self.send(500, "Internal error", "text/plain")
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         try:
             f = self.form()
+            if path.startswith("/p/"):
+                return self.pub_post(path, f)
             if path == "/login":
                 return self.login(f)
             sess = self.session()
@@ -337,6 +355,9 @@ class App(BaseHTTPRequestHandler):
         except HubsError as ex:
             sess = self.session()
             return self.page("Error", f'<div class="flash">{e(ex)}</div><a class="btn alt" href="/">Back</a>', sess, 400)
+        except Exception as ex:  # noqa: BLE001
+            sys.stderr.write(f"internal error on POST: {type(ex).__name__}\n")
+            return self.send(500, "Internal error", "text/plain")
 
     # ------------------------------------------------------------------ login
     def cookie(self, value, max_age):
@@ -402,7 +423,8 @@ class App(BaseHTTPRequestHandler):
 <span>Users</span><span>{e(st['users'])}</span><span>Online now</span><span>{e(st['online'])}</span>
 <span>Last auth</span><span>{e(st['last_auth'] or 'never')} {e(st['last_auth_result'] or '')}</span>
 <span>Last accounting</span><span>{e(st['last_acct'] or 'never')}</span>
-<span>Today</span><span>{tt['sessions']} sessions · {ops.human_bytes(tt['up_bytes'] + tt['down_bytes'])}</span></div>
+<span>Today</span><span>{tt['sessions']} sessions · {ops.human_bytes(tt['up_bytes'] + tt['down_bytes'])}</span>
+<span>Registrations</span><span>{(lambda n: f'<a href="/site/{e(s["id"])}/registrations"><b>{n} waiting</b></a>' if n else 'none waiting')(ops.pending_count(s["id"]))}</span></div>
 <p><a class="btn" href="/site/{e(s['id'])}">Manage users</a> <a class="btn alt" href="/site/{e(s['id'])}/online">Online</a>
 <a class="btn alt" href="/site/{e(s['id'])}/reports">Reports</a></p></div>""")
         top, reqs = "", ""
@@ -477,6 +499,29 @@ class App(BaseHTTPRequestHandler):
                 if core.is_device(u):
                     return self.site_page(sess, site, f'<div class="flash ok">Device <b>{e(u)}</b> added. It signs in automatically by MAC.</div>')
                 return self.site_page(sess, site, self.pw_flash(u, pw, "created"))
+            if len(parts) == 3 and parts[0] == "registrations" and parts[2] in ("approve", "reject"):
+                try:
+                    rid = int(parts[1])
+                except ValueError:
+                    raise HubsError("bad request id") from None
+                if parts[2] == "approve":
+                    u, pw = ops.approve(sid, rid, f.get("username", ""), f.get("plan") or core.STANDARD_PLAN, actor)
+                    with core.tx(con):
+                        core.audit(con, actor, "registration.approve", sid, f"id={rid} user={u} plan={f.get('plan')}")
+                    return self.registrations_page(sess, site, f'<div class="flash ok">Approved: <b>{e(u)}</b>. The guest\'s page now shows '
+                                                   f'the login once. If you hand it over yourself, the password is <span class="pw">{e(pw)}</span></div>')
+                ops.reject(sid, rid, f.get("reason", ""), actor)
+                with core.tx(con):
+                    core.audit(con, actor, "registration.reject", sid, f"id={rid}")
+                return self.registrations_page(sess, site, '<div class="flash ok">Request rejected.</div>')
+            if parts == ["branding", "save"]:
+                logo = self.files.get("logo")
+                hotspot.save_branding(sid, {k: f.get(k, "") for k in ("title", "welcome", "footer", "primary", "accent")} |
+                                      {k: f.get(k, "0") for k in ("register", "password", "codes")},
+                                      logo=logo, remove_logo=f.get("remove_logo") == "1")
+                with core.tx(con):
+                    core.audit(con, actor, "branding.save", sid, "logo" if logo else "")
+                return self.branding_page(sess, site, '<div class="flash ok">Saved. Re-run the install commands below on the router to update its login page.</div>')
             if parts == ["plans", "save"]:
                 name = ops.plan_save(sid, f.get("name", ""), f.get("label", ""), f.get("rate", ""),
                                      f.get("daily_minutes") or 0, f.get("validity_hours") or 0)
@@ -699,8 +744,11 @@ the portal. A Hubs password is also generated (shown once) as a fallback login.<
     # ------------------------------------------------------------------ site tabs: online, plans, vouchers, reports
     def tabs(self, site, on):
         sid = e(site["id"])
-        items = [("users", "Users", ""), ("online", "Online now", "/online"), ("plans", "Plans", "/plans"),
-                 ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"), ("import", "Bulk import", "/import")]
+        n = ops.pending_count(site["id"])
+        items = [("users", "Users", ""), ("online", "Online now", "/online"),
+                 ("registrations", f"Registrations ({n})" if n else "Registrations", "/registrations"),
+                 ("plans", "Plans", "/plans"), ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"),
+                 ("import", "Bulk import", "/import"), ("branding", "Login page", "/branding")]
         return '<nav class="tabs">' + "".join(
             f'<a class="{"on" if k == on else ""}" href="/site/{sid}{path}">{label}</a>' for k, label, path in items) + "</nav>"
 
@@ -832,6 +880,52 @@ pass from the first login). On the login page the code is typed as both username
 <h2>Top users by data</h2><table><tr><th>User</th><th class="num">Sessions</th><th class="num">Time</th><th class="num">Data</th></tr>
 {top or '<tr><td colspan=4>No sessions in this period.</td></tr>'}</table>"""
         self.page(f"{site['name']} · reports", body, sess)
+
+    def registrations_page(self, sess, site, flash=""):
+        sid, csrf = e(site["id"]), e(sess["csrf"])
+        popts = self.plan_options(site["id"])
+        rows = []
+        for r in ops.registrations(site["id"], "pending"):
+            rows.append(f"""<tr><td><b>{e(r['name'])}</b><br><span class="muted">{e(r['phone'])}</span></td>
+<td>{e(r['note']) or '-'}<br><span class="muted">{e(r['mac'])}</span></td><td>{fmt_ts(r['created_at'])}</td><td>
+<form method="post" action="/site/{sid}/registrations/{int(r['id'])}/approve" class="row"><input type="hidden" name="csrf" value="{csrf}">
+<input name="username" value="{e(ops.suggest_username(r['phone']))}" size="12"><select name="plan">{popts}</select><button>Approve</button></form>
+<form method="post" action="/site/{sid}/registrations/{int(r['id'])}/reject" class="row"><input type="hidden" name="csrf" value="{csrf}">
+<input name="reason" placeholder="reason (optional, shown to guest)" size="22"><button class="alt">Reject</button></form></td></tr>""")
+        done = "".join(f"<tr><td>{e(r['name'])}<br><span class='muted'>{e(r['phone'])}</span></td><td>{e(r['status'])}</td>"
+                       f"<td>{e(r['username']) or '-'}</td><td>{e(r['decided_by'])}<br><span class='muted'>{fmt_ts(r['decided_at'])}</span></td></tr>"
+                       for r in ops.registrations(site["id"], None, 50))
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "registrations")}
+<p class="muted">Guests ask for access on the public page <code>https://hubs.insider.co.tz/p/{sid}/register</code> (linked from the
+Wi-Fi login page). Approve creates the account on the chosen plan; the guest's waiting page then shows the login once.
+Requests and their names/phones are deleted 90 days after a decision.</p>
+<table class="mb"><tr><th>Name / phone</th><th>Note / device</th><th>Asked</th><th></th></tr>{''.join(rows) or '<tr><td colspan=4>No pending requests.</td></tr>'}</table>
+<h2>Recent decisions</h2><table><tr><th>Name / phone</th><th>Status</th><th>Username</th><th>By</th></tr>{done or '<tr><td colspan=4>None yet.</td></tr>'}</table>"""
+        self.page(f"{site['name']} · registrations", body, sess)
+
+    def branding_page(self, sess, site, flash=""):
+        sid, csrf = e(site["id"]), e(sess["csrf"])
+        b = hotspot.branding(site["id"])
+        lf = hotspot.logo_file(b)
+        logo = (f'<p><img src="/p/{sid}/hotspot/{e(lf[0])}" alt="logo" class="logo-prev"></p>'
+                f'<label><input type="checkbox" name="remove_logo" value="1"> remove logo</label>') if lf else '<p class="muted">No logo yet.</p>'
+        chk = lambda k, label: f'<label><input type="checkbox" name="{k}" value="1"{" checked" if b[k] == "1" else ""}> {label}</label><br>'
+        body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "branding")}
+<div class="card mb"><h2>Branding</h2>
+<form method="post" action="/site/{sid}/branding/save" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{csrf}">
+{logo}<p><b>Logo</b> (PNG, JPEG or SVG, max 150 KB) <input type="file" name="logo" accept="image/png,image/jpeg,image/svg+xml"></p>
+<p class="row"><input name="title" value="{e(b['title'])}" placeholder="title (default: site name)" size="30">
+<input name="welcome" value="{e(b['welcome'])}" placeholder="welcome text" size="40"></p>
+<p class="row">Main colour <input type="color" name="primary" value="{e(b['primary'])}"> Button colour <input type="color" name="accent" value="{e(b['accent'])}">
+<input name="footer" value="{e(b['footer'])}" placeholder="footer" size="30"></p>
+<p>{chk('codes', 'Show "Have a code?" box (vouchers)')}{chk('register', 'Show "Register" link (self-registration with approval)')}{chk('password', 'Show "Change password" link')}</p>
+<button>Save</button> <a class="btn alt" href="/p/{sid}/register">Open the public register page</a></form></div>
+<div class="card"><h2>Install on the router</h2>
+<p class="muted">Paste in the router terminal (Safe Mode not needed). It downloads the login, status and logout pages from
+Hubs into the HotSpot folder and lets devices reach Hubs before they log in (for Register / Change password).
+Run it again after every change above. Back to MikroTik's own pages: <code>/ip hotspot reset-html hotspot1</code>.</p>
+<textarea readonly rows="14" class="code">{e(hotspot.install_script(site, b))}</textarea></div>"""
+        self.page(f"{site['name']} · login page", body, sess)
 
     def routeros(self, sess, site):
         p = core.site_dir(site["id"]) / "routeros" / f"{site['id']}.rsc"
