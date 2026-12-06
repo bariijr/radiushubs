@@ -317,6 +317,15 @@ collected). `./hubs prune` deletes decided requests (names and phones) after 90 
   and on demand.
 - **NPM** (needed once, to publish tenant addresses): gate only the platform area; see `docs` note in the deploy message.
 
+## Browsing log and site policy (phase 4)
+
+- **Browsing tab**: the router forces all client DNS through itself, blocks DNS-over-TLS and known DNS-over-HTTPS servers, and posts DNS lookups
+  to `/p/<site>/dnslog` (per-site token header). Hubs keeps only per-day, per-person base-domain counts with a category, for 90 days
+  (`core.DNS_RETENTION_DAYS`, pruned nightly). The login and registration pages tell guests. `./hubs r2 set|test|lifecycle|push` copies finished days to Cloudflare R2.
+- **Policy tab**: block lists, categories, common-VPN blocking, port blocks, and sending chosen sites through a WireGuard tunnel the client uploads
+  (wg-quick file; the private key is stored in `db/policy.json` 0600 and never shown again). Everything is generated as idempotent RouterOS >= 7.5 commands;
+  blocked names answer NXDOMAIN, tunnelled names go through a routing mark; tunnel down = those sites fail closed.
+
 ## One session per account
 
 **Enforced now (pilot default: refuse the second device):**

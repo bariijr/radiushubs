@@ -165,6 +165,7 @@ check "deleting a person removes the phone sign-in" test "$(rad nas1 10.98.0.101
 echo "== notification routing (no network)"
 check "notify routing and templates" python3 "$HUBS/tests/notify_test.py" >/dev/null
 check "browsing log, retention and router script" python3 "$HUBS/tests/dns_test.py" >/dev/null
+check "site policy and tunnel config" python3 "$HUBS/tests/policy_test.py" >/dev/null
 
 echo "== accounting + one session per account"
 SID=t$(date +%s)

@@ -27,6 +27,7 @@ from hubsctl import core, hotspot, identity, notify, ops, qr  # noqa: E402
 from platform_pages import PlatformMixin  # noqa: E402
 from tenant_pages import TenantMixin  # noqa: E402
 from browsing_pages import BrowsingMixin  # noqa: E402
+from policy_pages import PolicyMixin  # noqa: E402
 from public import PublicMixin  # noqa: E402
 from hubsctl.core import HubsError  # noqa: E402
 
@@ -109,7 +110,7 @@ textarea.code{width:100%;font-family:ui-monospace,monospace;font-size:12px}.logo
 """
 
 
-class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, BaseHTTPRequestHandler):
+class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, PolicyMixin, BaseHTTPRequestHandler):
     server_version = "hubs-admin"
     sys_version = ""
 
@@ -355,6 +356,8 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, BaseHTTPReques
                     return self.reports_page(sess, site, qs)
                 if len(parts) == 3 and parts[2] == "browsing":
                     return self.browsing_page(sess, site, qs)
+                if len(parts) == 3 and parts[2] == "policy":
+                    return self.policy_page(sess, site, show_script=qs.get("script") == "1")
                 if len(parts) == 3 and parts[2] == "browsing.csv":
                     return self.browsing_csv(sess, site, qs)
                 if len(parts) == 3 and parts[2] == "sessions.csv":
@@ -413,6 +416,10 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, BaseHTTPReques
                     return self.import_action(sess, site, f)
                 if parts[2] == "browsing":
                     return self.browsing_action(sess, site, parts[2:], f)
+                if parts[2] == "policy":
+                    r = self.policy_action(sess, site, parts[2:], f)
+                    if r is not None:
+                        return r
                 return self.site_action(sess, site, parts[2:], f)
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
         except HubsError as ex:
@@ -900,7 +907,7 @@ the portal. A Hubs password is also generated (shown once) as a fallback login.<
         n = ops.pending_count(site["id"])
         items = [("users", "Users", ""), ("online", "Online now", "/online"),
                  ("registrations", f"Registrations ({n})" if n else "Registrations", "/registrations"),
-                 ("plans", "Plans", "/plans"), ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"), ("browsing", "Browsing", "/browsing"),
+                 ("plans", "Plans", "/plans"), ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"), ("browsing", "Browsing", "/browsing"), ("policy", "Policy", "/policy"),
                  ("import", "Bulk import", "/import"), ("branding", "Login page", "/branding")]
         return '<nav class="tabs">' + "".join(
             f'<a class="{"on" if k == on else ""}" href="/site/{sid}{path}">{label}</a>' for k, label, path in items) + "</nav>"
