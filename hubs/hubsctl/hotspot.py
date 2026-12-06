@@ -22,6 +22,7 @@ BRAND_DEFAULTS = {
     "register": "1",             # show "Register" link
     "password": "1",             # show "Change password" link
     "codes": "1",                # show "Have a code?" box
+    "router_host": "192.168.88.1",  # address guests reach the router login page on (used in voucher QR codes)
     "logo_mime": "",
     "logo_b64": "",
 }
@@ -65,6 +66,11 @@ def save_branding(site_id: str, values: dict, logo: bytes | None = None, remove_
     for k in ("register", "password", "codes"):
         if k in values:
             upd[k] = "1" if values.get(k) in ("1", "on", "yes", True) else "0"
+    if "router_host" in values:
+        v = (values.get("router_host") or "").strip().lower() or BRAND_DEFAULTS["router_host"]
+        if not re.match(r"^[a-z0-9]([a-z0-9.-]{0,60}[a-z0-9])?$", v):
+            raise HubsError("router address must be an IP or host name, e.g. 192.168.88.1")
+        upd["router_host"] = v
     if remove_logo:
         upd["logo_mime"], upd["logo_b64"] = "", ""
     elif logo:
@@ -206,6 +212,11 @@ function useCode() {{
   if (doLogin()) document.login.submit();
   return false;
 }}
+// A scanned voucher QR opens this page as /login?code=XXXX: fill the code and sign in.
+(function () {{
+  var m = /[?&]code=([A-Za-z0-9]{{4,40}})(?:&|$)/.exec(location.search);
+  if (m && document.code) {{ window.addEventListener('load', function () {{ document.code.code.value = m[1]; useCode(); }}); }}
+}})();
 </script>
 <form name="login" action="$(link-login-only)" method="post" onsubmit="return doLogin()">
 <input type="hidden" name="dst" value="$(link-orig)"><input type="hidden" name="popup" value="true">

@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from hubsctl import core, hotspot, identity, notify, ops  # noqa: E402
+from hubsctl import core, hotspot, identity, notify, ops, qr  # noqa: E402
 from platform_pages import PlatformMixin  # noqa: E402
 from tenant_pages import TenantMixin  # noqa: E402
 from public import PublicMixin  # noqa: E402
@@ -101,7 +101,7 @@ input[type=checkbox]{padding:0}textarea{border:1px solid #d4d4d8;border-radius:1
 .stat{background:#fff;border-radius:16px;padding:14px 16px;box-shadow:0 1px 3px rgba(0,0,0,.08)}.stat b{display:block;font-size:22px}
 .stat span{color:var(--muted);font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
 .vgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.voucher{border:1px dashed #a1a1aa;border-radius:12px;padding:12px;text-align:center;background:#fff;break-inside:avoid}
-.voucher b{display:block;font-family:ui-monospace,monospace;font-size:20px;letter-spacing:2px;margin:6px 0}.voucher span{font-size:12px;color:var(--muted)}
+.voucher .qr{width:110px;margin:6px auto 0}.voucher .qr svg{width:100%;height:auto;display:block}.voucher b{display:block;font-family:ui-monospace,monospace;font-size:20px;letter-spacing:2px;margin:6px 0}.voucher span{font-size:12px;color:var(--muted)}
 textarea.code{width:100%;font-family:ui-monospace,monospace;font-size:12px}.logo-prev{max-height:80px;max-width:220px}
 @media print{header,.noprint,.tabs{display:none}main{margin:0;max-width:none}body{background:#fff}}
 """
@@ -619,7 +619,7 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
                 return self.registrations_page(sess, site, '<div class="flash ok">Request rejected.</div>')
             if parts == ["branding", "save"]:
                 logo = self.files.get("logo")
-                hotspot.save_branding(sid, {k: f.get(k, "") for k in ("title", "welcome", "footer", "primary", "accent")} |
+                hotspot.save_branding(sid, {k: f.get(k, "") for k in ("title", "welcome", "footer", "primary", "accent", "router_host")} |
                                       {k: f.get(k, "0") for k in ("register", "password", "codes")},
                                       logo=logo, remove_logo=f.get("remove_logo") == "1")
                 with core.tx(con):
@@ -985,8 +985,11 @@ pass from the first login). On the login page the code is typed as both username
         with core.tx(con):
             core.audit(con, f"web:{sess['user']}", "voucher.view", site["id"], f"batch={batch}")
         con.close()
+        host = hotspot.branding(site["id"])["router_host"]
         cards = "".join(
-            f'<div class="voucher"><span>{e(site["name"])} Wi-Fi</span><b>{e(c["code"])}</b>'
+            f'<div class="voucher"><span>{e(site["name"])} Wi-Fi</span>'
+            f'<div class="qr">{qr.svg("http://" + host + "/login?code=" + c["code"], label="Scan to sign in")}</div>'
+            f'<b>{e(c["code"])}</b>'
             f'<span>{e(plans.get(c["plan"], {}).get("label", c["plan"]))}{" · USED" if c["first_use"] else ""}'
             f'{" · DISABLED" if c["status"] == "disabled" else ""}</span></div>' for c in codes)
         body = f"""<div class="noprint"><h1>{e(site['name'])} · vouchers {e(batch)}</h1>
@@ -1060,7 +1063,8 @@ Requests and their names/phones are deleted 90 days after a decision.</p>
 <p class="row"><input name="title" value="{e(b['title'])}" placeholder="title (default: site name)" size="30">
 <input name="welcome" value="{e(b['welcome'])}" placeholder="welcome text" size="40"></p>
 <p class="row">Main colour <input type="color" name="primary" value="{e(b['primary'])}"> Button colour <input type="color" name="accent" value="{e(b['accent'])}">
-<input name="footer" value="{e(b['footer'])}" placeholder="footer" size="30"></p>
+<input name="footer" value="{e(b['footer'])}" placeholder="footer" size="30">
+<label class="muted">Router address (for voucher QR codes) <input name="router_host" value="{e(b['router_host'])}" size="16"></label></p>
 <p>{chk('codes', 'Show "Have a code?" box (vouchers)')}{chk('register', 'Show "Register" link (self-registration with approval)')}{chk('password', 'Show "Change password" link')}</p>
 <button>Save</button> <a class="btn alt" href="/p/{sid}/register">Open the public register page</a></form></div>
 <div class="card"><h2>Install on the router</h2>
