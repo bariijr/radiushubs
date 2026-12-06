@@ -162,6 +162,9 @@ python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDA
 "$HUBS/hubs" user delete am-electrical pphiri >/dev/null 2>&1
 check "deleting a person removes the phone sign-in" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap 0712888001 $PPW)")" = REJECT
 
+echo "== notification routing (no network)"
+check "notify routing and templates" python3 "$HUBS/tests/notify_test.py" >/dev/null
+
 echo "== accounting + one session per account"
 SID=t$(date +%s)
 acct(){ echo "Acct-Status-Type = $1, User-Name = \"pilot1\", Acct-Session-Id = \"$SID\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"AA:BB:CC:00:00:01\", Framed-IP-Address = 192.168.88.50, Acct-Session-Time = $2, Acct-Input-Octets = $3, Acct-Output-Octets = $4, $MA"; }

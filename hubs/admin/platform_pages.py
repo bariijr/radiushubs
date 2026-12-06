@@ -103,6 +103,31 @@ Credentials are stored in a private file on the server (not in the database, not
 <input name="to" placeholder="0712 345 678" required><button class="alt">Send test SMS</button></form>
 <p class="muted">The gateway must be https and a public address. Redirects are not followed. Beem Africa is preset: choose it, then enter the API key and secret.
 Notify Africa and Airtel Tanzania need the custom template, because their API details are not built in.</p></div>"""
+        wa = v["whatsapp"]
+        wprov = wa.get("provider", "none")
+        wprovs = sel(wprov, "none", "Off") + "".join(sel(wprov, k, p["label"]) for k, p in notify.WA_PRESETS.items())
+        body += f"""<div class="card" style="margin-top:16px"><h2>WhatsApp</h2>
+<p class="muted">Used for people whose number is <b>not</b> +255 and who gave no email (people with an email get email first).
++255 numbers get SMS. Meta needs an approved template with four variables: {{{{1}}}} place, {{{{2}}}} username, {{{{3}}}} password, {{{{4}}}} link.
+Twilio sends free text, which WhatsApp only allows inside a 24 hour conversation window; for first contact use the Custom option with your Twilio content template.</p>
+<form method="post" action="/notifications/whatsapp"><input type="hidden" name="csrf" value="{e(sess['csrf'])}">
+<p class="row"><select name="provider">{wprovs}</select><input name="phone_id" value="{e(wa.get('phone_id', ''))}" placeholder="Meta phone number ID" size="22">
+<input name="sender" value="{e(wa.get('sender', ''))}" placeholder="Twilio From, e.g. +14155238886" size="24"></p>
+<p class="row"><input name="template" value="{e(wa.get('template', ''))}" placeholder="Meta template name" size="22"><input name="lang" value="{e(wa.get('lang', 'en'))}" size="5">
+<input name="api_key" type="password" placeholder="Meta token / Twilio Account SID" size="26" autocomplete="new-password">{setflag(wa, 'api_key')}
+<input name="api_secret" type="password" placeholder="Twilio Auth Token" size="24" autocomplete="new-password">{setflag(wa, 'api_secret')}</p>
+<details {'open' if wprov == 'custom' else ''}><summary><b>Custom HTTP API</b></summary>
+<p><input name="url" value="{e(wa.get('url', ''))}" placeholder="https://api.provider.com/whatsapp/send" size="52"> <select name="method">{sel(wa.get('method', 'POST'), 'POST', 'POST')}{sel(wa.get('method', 'POST'), 'GET', 'GET')}</select>
+<select name="auth">{sel(wa.get('auth', ''), '', 'Auth: provider default')}{sel(wa.get('auth', ''), 'basic', 'Basic')}{sel(wa.get('auth', ''), 'bearer', 'Bearer')}{sel(wa.get('auth', ''), 'none', 'None')}</select></p>
+<p><label>Extra headers (JSON)<br><textarea name="headers" rows="2" cols="60">{e(wa.get('headers', ''))}</textarea></label></p>
+<p><label>Body template. Placeholders: {{to}} {{to_json}} {{to_url}} {{message}} {{message_json}} {{message_url}} {{display_json}} {{username_json}} {{password_json}} {{link_json}} {{sender_json}} {{template_json}}<br>
+<textarea name="body" rows="4" cols="60">{e(wa.get('body', ''))}</textarea></label></p>
+<p><label>Success text (optional)<br><input name="ok_text" value="{e(wa.get('ok_text', ''))}" size="30"></label></p></details>
+<button>Save WhatsApp settings</button></form>
+<form method="post" action="/notifications/test-whatsapp" class="row" style="margin-top:8px"><input type="hidden" name="csrf" value="{e(sess['csrf'])}">
+<input name="to" placeholder="+1 415 555 0123" required><button class="alt">Send test WhatsApp</button></form></div>
+<div class="card" style="margin-top:16px"><h2>Who gets what</h2><p>+255 phone: SMS (and email if given). Any other country: email first; WhatsApp when there is no email or the email fails.
+Never repeated on a channel that already delivered.</p></div>"""
         self.page("Notifications", body, sess)
 
     def notify_action(self, sess, parts, f):
@@ -114,6 +139,13 @@ Notify Africa and Airtel Tanzania need the custom template, because their API de
             elif parts == ["notifications", "sms"]:
                 notify.update(sms={k: f.get(k, "") for k in notify.SMS_FIELDS})
                 msg = "SMS settings saved."
+            elif parts == ["notifications", "whatsapp"]:
+                notify.update(whatsapp={k: f.get(k, "") for k in notify.WA_FIELDS})
+                msg = "WhatsApp settings saved."
+            elif parts == ["notifications", "test-whatsapp"]:
+                notify.send_whatsapp(identity.normalize_phone(f.get("to", "")), "Insider Hubs test message.",
+                                     {"display": "Insider Hubs", "username": "test", "password": "test", "link": "https://hubs.insider.co.tz"})
+                msg = "Test WhatsApp accepted by the gateway."
             elif parts == ["notifications", "test-email"]:
                 notify.send_email(identity.normalize_email(f.get("to", "")), "Insider Hubs test", "This is a test message from Insider Hubs.")
                 msg = "Test email sent."
