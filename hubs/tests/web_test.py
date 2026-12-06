@@ -221,15 +221,17 @@ s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "guest
 check("site admin saves a plan (512k, 30 min/day)", s == 200 and "guest-web" in d and "512k/512k" in d and "30 min/day" in d)
 s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "bad", "rate": "fast"})
 check("invalid plan speed refused", s == 400)
-s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "wk-bundle", "label": "Weekly", "rate": "1M/1M", "burst": "2M/2M", "data_amount": "2", "data_unit": "GB",
+s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "wk-bundle", "label": "Weekly", "rate": "1M/1M", "burst": "2M/2M", "data_amount": "2", "data_unit": "GB", "data_period": "monthly",
                                                      "devices": "3", "price": "10000", "window_from": "06:00", "window_to": "22:00", "window_days": "Wk"})
 check("plan with data cap, burst, devices, hours and price saved", s == 200 and "saved" in d)
 s, d, _ = sa.req("GET", "/site/site-2/plans")
-check("plans page describes the new limits and prints the router profile for 3 devices", "2 GB total data" in d and "3 devices at once" in d and "06:00-22:00 Mon-Fri" in d and "price 10,000" in d and "shared-users=3" in d)
+check("plans page describes the new limits and prints the router profile for 3 devices", "2 GB data per month" in d and "3 devices at once" in d and "06:00-22:00 Mon-Fri" in d and "price 10,000" in d and "shared-users=3" in d)
 s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "bad-hours", "window_from": "22:00", "window_to": "06:00"})
 check("allowed hours past midnight refused", s == 400)
 s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "bad-dev", "devices": "50"})
 check("too many devices refused", s == 400)
+s, d, _ = sa.req("POST", "/site/site-2/plans/save", {"csrf": tok, "name": "bad-per", "data_amount": "1", "data_period": "yearly"})
+check("unknown data period refused", s == 400)
 s, d, r = sa.req("POST", "/site/site-2/vouchers/make", {"csrf": tok, "plan": "guest-web", "count": "3", "note": "web test"})
 loc = r.getheader("Location") or ""
 check("voucher batch made, redirects to print page", s in (302, 303) and "/site/site-2/vouchers/" in loc)

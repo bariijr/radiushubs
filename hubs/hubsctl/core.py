@@ -360,7 +360,7 @@ _SITE_COLUMNS["hubs_kicks"] = [("typed", "TEXT NOT NULL DEFAULT ''")]
 _SITE_COLUMNS["hubs_plans"] = [("data_mb", "INTEGER NOT NULL DEFAULT 0"), ("price", "INTEGER NOT NULL DEFAULT 0"),
                                ("devices", "INTEGER NOT NULL DEFAULT 1"), ("window_days", "TEXT NOT NULL DEFAULT ''"),
                                ("window_from", "TEXT NOT NULL DEFAULT ''"), ("window_to", "TEXT NOT NULL DEFAULT ''"),
-                               ("burst", "TEXT NOT NULL DEFAULT ''")]
+                               ("burst", "TEXT NOT NULL DEFAULT ''"), ("data_period", "TEXT NOT NULL DEFAULT 'total'")]
 _SITE_MIGRATED: set[str] = set()
 STANDARD_PLAN = "standard"
 PLAN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,23}$")
@@ -404,6 +404,23 @@ def site_db(site_id: str, create: bool = False) -> sqlite3.Connection:
     return con
 
 
+DATA_PERIODS = ("total", "daily", "weekly", "monthly")
+DATA_ATTR = {"total": "Hubs-Max-Data-MB", "daily": "Hubs-Max-Data-Daily-MB", "weekly": "Hubs-Max-Data-Weekly-MB",
+             "monthly": "Hubs-Max-Data-Monthly-MB"}
+
+
+def period_start(period: str, ts: float | None = None) -> int:
+    """Epoch start of the current data period in local time (Africa/Dar_es_Salaam): midnight, Sunday midnight, the 1st."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    d = datetime.fromtimestamp(ts or time.time(), ZoneInfo("Africa/Dar_es_Salaam")).replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "weekly":
+        d -= timedelta(days=(d.weekday() + 1) % 7)
+    elif period == "monthly":
+        d = d.replace(day=1)
+    return int(d.timestamp()) if period != "total" else 0
+
+
 def _kbit(v: str) -> int:
     return int(v[:-1]) * (1000 if v[-1] == "M" else 1)
 
@@ -429,7 +446,8 @@ def _write_plan_group(con, plan: sqlite3.Row, user_profile: str, interim: int) -
     devices = int(plan["devices"] or 1)
     checks = [("Simultaneous-Use", str(devices))]
     if plan["data_mb"]:
-        checks.append(("Hubs-Max-Data-MB", str(plan["data_mb"])))               # sqlcounter datacounter (total since account creation)
+        # sqlcounter: one counter per period (reset at local midnight / Sunday / the 1st), or total since account creation
+        checks.append((DATA_ATTR.get(plan["data_period"], "Hubs-Max-Data-MB"), str(plan["data_mb"])))
     if plan["window_from"] and plan["window_to"]:
         checks.append(("Login-Time", f"{plan['window_days'] or 'Al'}{plan['window_from']}-{plan['window_to']}"))
     if plan["daily_minutes"]:

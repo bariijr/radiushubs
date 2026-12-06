@@ -38,3 +38,39 @@ sqlcounter datacounter {
 	reset = never
 	query = "SELECT IFNULL(SUM(IFNULL(acctinputoctets,0) + IFNULL(acctoutputoctets,0)), 0) / 1048576 FROM radacct WHERE username = '%{${key}}'"
 }
+
+# Hubs-Max-Data-Daily-MB: data per daily period (a session counts towards the period it started in).
+sqlcounter datacounter_daily {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Hubs-Data-Daily-Used-MB
+	check_name = Hubs-Max-Data-Daily-MB
+	reply_name = Hubs-Data-Left-MB
+	key = User-Name
+	reset = daily
+	query = "SELECT IFNULL(SUM(IFNULL(acctinputoctets,0) + IFNULL(acctoutputoctets,0)), 0) / 1048576 FROM radacct WHERE username = '%{${key}}' AND acctstarttime >= %%b"
+}
+
+# Hubs-Max-Data-Weekly-MB: data per weekly period (a session counts towards the period it started in).
+sqlcounter datacounter_weekly {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Hubs-Data-Weekly-Used-MB
+	check_name = Hubs-Max-Data-Weekly-MB
+	reply_name = Hubs-Data-Left-MB
+	key = User-Name
+	reset = weekly
+	query = "SELECT IFNULL(SUM(IFNULL(acctinputoctets,0) + IFNULL(acctoutputoctets,0)), 0) / 1048576 FROM radacct WHERE username = '%{${key}}' AND acctstarttime >= %%b"
+}
+
+# Hubs-Max-Data-Monthly-MB: data per monthly period (a session counts towards the period it started in).
+sqlcounter datacounter_monthly {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Hubs-Data-Monthly-Used-MB
+	check_name = Hubs-Max-Data-Monthly-MB
+	reply_name = Hubs-Data-Left-MB
+	key = User-Name
+	reset = monthly
+	query = "SELECT IFNULL(SUM(IFNULL(acctinputoctets,0) + IFNULL(acctoutputoctets,0)), 0) / 1048576 FROM radacct WHERE username = '%{${key}}' AND acctstarttime >= %%b"
+}

@@ -647,7 +647,7 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, PolicyMixin, B
                 name = ops.plan_save(sid, f.get("name", ""), f.get("label", ""), f.get("rate", ""),
                                      f.get("daily_minutes") or 0, f.get("validity_hours") or 0, data_mb, f.get("price") or 0,
                                      f.get("devices") or 1, f.get("window_days", ""), f.get("window_from", ""), f.get("window_to", ""),
-                                     f.get("burst", ""))
+                                     f.get("burst", ""), f.get("data_period", "total"))
                 with core.tx(con):
                     core.audit(con, actor, "plan.save", sid, f"plan={name}")
                 return self.plans_page(sess, site, f'<div class="flash ok">Plan <b>{e(name)}</b> saved. It applies at each user\'s next login.</div>')
@@ -980,13 +980,14 @@ session (they can log in again); <b>Suspend</b> also disables the account. Re-en
 <input name="devices" type="number" min="1" max="10" value="1" title="devices at the same time"> devices at once</p>
 <p class="row"><input name="daily_minutes" type="number" min="0" max="1440" placeholder="minutes per day (0 = no limit)">
 <input name="validity_hours" type="number" min="0" max="8760" placeholder="valid hours after first login (0 = no expiry)">
-<input name="data_amount" type="number" min="0" step="any" placeholder="total data (0 = no cap)"><select name="data_unit"><option>MB</option><option>GB</option></select></p>
+<input name="data_amount" type="number" min="0" step="any" placeholder="total data (0 = no cap)"><select name="data_unit"><option>MB</option><option>GB</option></select>
+<select name="data_period"><option value="total">in total</option><option value="daily">per day</option><option value="weekly">per week</option><option value="monthly">per month</option></select></p>
 <p class="row">Allowed hours <input name="window_from" type="time"> to <input name="window_to" type="time">
 <select name="window_days"><option value="">every day</option><option value="Wk">Mon-Fri</option><option value="Wd">weekends</option></select> <span class="muted">(leave empty for any time)</span></p>
 <button>Save plan</button></form>
 <p class="muted">Same id = change that plan. Speed is upload/download (k = kbit/s, M = Mbit/s); a burst lets a connection go faster for a few seconds.
-Minutes per day reset at midnight. "Valid hours" counts from the first login (24 = a day pass). Total data counts everything the account has used since it
-was created (a voucher = its own bundle); a user over the cap is disconnected within about two minutes. Allowed hours are local time and must not cross midnight.
+Minutes per day reset at midnight. "Valid hours" counts from the first login (24 = a day pass). Data is counted per day, week (from Sunday), month, or in total since the account was created (a voucher = its own bundle); it renews
+automatically at local midnight / Sunday / the 1st, and a user over the cap is disconnected within about two minutes. Allowed hours are local time and must not cross midnight.
 Changes apply from each user's next login.</p>{prof}</div>"""
         self.page(f"{site['name']} · plans", body, sess)
 

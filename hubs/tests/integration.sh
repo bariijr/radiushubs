@@ -69,7 +69,7 @@ sleep 2
 
 echo "== users (same username at both sites, different passwords)"
 for u in pilot1 pilot2 guest-a guest-b guest1 02:AA:BB:CC:DD:01 02:AA:BB:CC:DD:03; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
-python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM radacct WHERE username IN ('guest1','pilot2') OR username IN ('bundle1','office1','allday1') OR username GLOB '[1-9]*'\"); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" 2>/dev/null || true
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM radacct WHERE username IN ('guest1','pilot2') OR username IN ('bundle1','office1','allday1','dbundle1','dbundle2','mbundle1') OR username GLOB '[1-9]*'\"); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" 2>/dev/null || true
 rm -f "$HUBS_VAR"/sites/*/db/policy.json "$HUBS_VAR"/sites/*/db/dnslog.token
 "$HUBS/hubs" user delete site-2 pilot1 >/dev/null 2>&1
 "$HUBS/hubs" sessions am-electrical --close-stale 0 >/dev/null
@@ -255,6 +255,25 @@ O=$(rmsg "$(pap bundle1 Bundle-pass-1)")
 check "data cap used up: login refused with a clear message" grep -q "data bundle is used up" <<<"$O"
 "$HUBS/hubs" reconcile --quiet >/dev/null 2>&1
 check "data cap used up: the running session is queued for disconnect" bash -c "'$HUBS/hubs' audit --limit 40 | grep -q 'data-cap.disconnect'"
+HUBS_VAR="$HUBS_VAR" python3 -c "
+import sys; sys.path.insert(0, '$HUBS')
+from hubsctl import ops
+ops.plan_save('am-electrical', 'dbundle', 'Daily 1MB', '', 0, 0, data_mb=1, data_period='daily')
+ops.plan_save('am-electrical', 'mbundle', 'Monthly 1MB', '', 0, 0, data_mb=1, data_period='monthly')"
+for u in dbundle1 dbundle2 mbundle1; do pl=dbundle; [ "$u" = mbundle1 ] && pl=mbundle; echo "Per-pass-1" | "$HUBS/hubs" user add am-electrical $u --plan $pl --password-stdin >/dev/null; done
+gper(){ echo "Acct-Status-Type = Interim-Update, User-Name = \"$1\", Acct-Session-Id = \"$2\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:0c\", Framed-IP-Address = 192.168.88.72, Acct-Session-Time = 60, Acct-Input-Octets = 300000, Acct-Output-Octets = 1500000, Event-Timestamp = $3, $MA"; }
+NOWTS=$(date +%s)
+check "accounting: dbundle1 used 1.8 MB today" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gper dbundle1 pd1-$NOWTS $NOWTS)")" = ACCT_OK
+check "accounting: dbundle2 used 1.8 MB two days ago" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gper dbundle2 pd2-$NOWTS $((NOWTS - 172800)))")" = ACCT_OK
+check "accounting: mbundle1 used 1.8 MB two days ago" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gper mbundle1 pm1-$NOWTS $((NOWTS - 172800)))")" = ACCT_OK
+O=$(rmsg "$(pap dbundle1 Per-pass-1)")
+check "daily data cap used today: refused, renews message" grep -q "renews automatically" <<<"$O"
+O=$(rmsg "$(pap dbundle2 Per-pass-1)")
+check "daily data cap: yesterday's use does not count" grep -q "Access-Accept" <<<"$O"
+if [ "$(TZ=Africa/Dar_es_Salaam date +%d)" -gt 2 ]; then
+  O=$(rmsg "$(pap mbundle1 Per-pass-1)")
+  check "monthly data cap: use earlier this month still counts" grep -q "renews automatically" <<<"$O"
+fi
 check "plans list shows price, devices and burst" bash -c "'$HUBS/hubs' plan list am-electrical | grep bundle | grep -q 'price 5,000' && '$HUBS/hubs' plan list am-electrical | grep bundle | grep -q '2 devices'"
 
 echo "== monitoring and disconnect (RADIUS Disconnect-Request to the router)"

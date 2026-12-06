@@ -35,7 +35,8 @@ def plan_describe(p: dict) -> str:
         parts[0] += f" (burst {p['burst']})"
     parts.append(f"{p['daily_minutes']} min/day" if p["daily_minutes"] else "no daily limit")
     if p.get("data_mb"):
-        parts.append(f"{human_mb(p['data_mb'])} total data")
+        per = p.get("data_period") or "total"
+        parts.append(f"{human_mb(p['data_mb'])} data " + ("in total" if per == "total" else f"per {({'daily': 'day', 'weekly': 'week', 'monthly': 'month'})[per]}"))
     if p["validity_hours"]:
         parts.append(f"valid {p['validity_hours']} h from first login")
     if p.get("devices", 1) > 1:
@@ -58,7 +59,7 @@ TIME_RE = re.compile(r"^([01]\d|2[0-3]):?([0-5]\d)$")
 
 def plan_save(site_id: str, name: str, label: str, rate: str = "", daily_minutes: int = 0,
               validity_hours: int = 0, data_mb: int = 0, price: int = 0, devices: int = 1, window_days: str = "",
-              window_from: str = "", window_to: str = "", burst: str = "") -> str:
+              window_from: str = "", window_to: str = "", burst: str = "", data_period: str = "total") -> str:
     name = (name or "").strip().lower()
     label = (label or "").strip()[:60] or name
     rate = (rate or "").strip().replace(" ", "")
@@ -82,6 +83,9 @@ def plan_save(site_id: str, name: str, label: str, rate: str = "", daily_minutes
         raise HubsError("data cap in MB: 0 (no cap) to 10,000,000")
     if not 0 <= price <= 100_000_000:
         raise HubsError("price: 0 to 100,000,000")
+    data_period = (data_period or "total").strip()
+    if data_period not in core.DATA_PERIODS:
+        raise HubsError("data cap period: total, daily, weekly or monthly")
     if not 1 <= devices <= 10:
         raise HubsError("devices at once: 1 to 10")
     window_days = (window_days or "").strip()
@@ -100,13 +104,13 @@ def plan_save(site_id: str, name: str, label: str, rate: str = "", daily_minutes
     with tx(con):
         t = now()
         con.execute("""INSERT INTO hubs_plans(name,label,rate,daily_minutes,validity_hours,created_at,updated_at,data_mb,price,devices,
-                         window_days,window_from,window_to,burst)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET label=excluded.label, rate=excluded.rate,
+                         window_days,window_from,window_to,burst,data_period)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET label=excluded.label, rate=excluded.rate,
                        daily_minutes=excluded.daily_minutes, validity_hours=excluded.validity_hours, data_mb=excluded.data_mb,
                        price=excluded.price, devices=excluded.devices, window_days=excluded.window_days,
-                       window_from=excluded.window_from, window_to=excluded.window_to, burst=excluded.burst,
+                       window_from=excluded.window_from, window_to=excluded.window_to, burst=excluded.burst, data_period=excluded.data_period,
                        updated_at=excluded.updated_at""", (name, label, rate, daily_minutes, validity_hours, t, t, data_mb, price,
-                                                           devices, window_days if wf else "", wf, wt, burst))
+                                                           devices, window_days if wf else "", wf, wt, burst, data_period))
     con.close()
     refresh_site_policy(site_id)
     return name
@@ -227,20 +231,21 @@ def request_kick(site_id: str, username: str, actor: str) -> int:
 
 
 def enforce_data_caps(site_id: str) -> int:
-    """Disconnect online accounts whose plan data cap is used up (the router cannot count the cap across sessions).
+    """Disconnect online accounts whose plan data cap (for the current day/week/month, or in total) is used up.
     RADIUS refuses their next login; this ends the session they are in. Run by `./hubs reconcile`."""
     con = site_db(site_id)
-    rows = con.execute("""
-      SELECT DISTINCT a.username FROM radacct a JOIN hubs_users u ON u.username=a.username JOIN hubs_plans p ON p.name=u.plan
-      WHERE a.acctstoptime IS NULL AND p.data_mb > 0
-        AND (SELECT IFNULL(SUM(IFNULL(x.acctinputoctets,0)+IFNULL(x.acctoutputoctets,0)),0) FROM radacct x WHERE x.username=a.username)
-            >= p.data_mb * 1048576
-        AND NOT EXISTS (SELECT 1 FROM hubs_kicks k WHERE k.username=a.username AND k.done_at IS NULL)""").fetchall()
+    rows = con.execute("""SELECT DISTINCT a.username, p.data_mb, p.data_period FROM radacct a
+        JOIN hubs_users u ON u.username=a.username JOIN hubs_plans p ON p.name=u.plan
+        WHERE a.acctstoptime IS NULL AND p.data_mb > 0
+          AND NOT EXISTS (SELECT 1 FROM hubs_kicks k WHERE k.username=a.username AND k.done_at IS NULL)""").fetchall()
+    over = []
+    for user, mb, per in rows:
+        used = con.execute("""SELECT IFNULL(SUM(IFNULL(acctinputoctets,0)+IFNULL(acctoutputoctets,0)),0) FROM radacct
+                              WHERE username=? AND CAST(acctstarttime AS INTEGER) >= ?""", (user, core.period_start(per or "total"))).fetchone()[0]
+        if used >= mb * 1048576:
+            over.append(user)
     con.close()
-    n = 0
-    for (u,) in rows:
-        n += request_kick(site_id, u, "data-cap")
-    return n
+    return sum(request_kick(site_id, u, "data-cap") for u in over)
 
 
 def pending_kicks(site_id: str) -> list[dict]:

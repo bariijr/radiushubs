@@ -77,6 +77,33 @@ server hubs {
 			}
 			reject
 		}
+		datacounter_daily {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "dataperiod"
+			}
+			reject
+		}
+		datacounter_weekly {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "dataperiod"
+			}
+			reject
+		}
+		datacounter_monthly {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "dataperiod"
+			}
+			reject
+		}
 		logintime {
 			userlock = 1
 		}
@@ -140,6 +167,11 @@ server hubs {
 			elsif (&control:Tmp-String-2 == "data") {
 				update reply {
 					&Reply-Message := "Your data bundle is used up."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "dataperiod") {
+				update reply {
+					&Reply-Message := "Your data allowance for this period is used up. It renews automatically."
 				}
 			}
 			elsif (&control:Tmp-String-2 == "window") {
