@@ -174,7 +174,7 @@ class PublicMixin:
 <label>Email<input name="email" type="email" maxlength="120" placeholder="you@example.com" value="{e(v.get('email', ''))}" autocomplete="email"></label>
 <p class="muted" style="font-size:12px">Phone or email is required. Either one can be used to sign in later.</p>
 <label>Room, company or reason (optional)<input name="note" maxlength="100" value="{e(v.get('note', ''))}"></label>
-<label class="chk"><input type="checkbox" name="consent" value="1" required> I agree that my name, phone and email are kept for Wi-Fi access and security, and deleted after 90 days.</label>
+<label class="chk"><input type="checkbox" name="consent" value="1" required> I agree that my name, phone and email are kept for Wi-Fi access and security, and that the websites (domains, not pages) I visit while connected are recorded against my account. All of it is deleted after 90 days.</label>
 <button type="submit">Send request</button></form>"""
         self.pub_page(site, b, "Register for Wi-Fi", body, 400 if msg else 200)
 

@@ -333,6 +333,9 @@ CREATE TABLE IF NOT EXISTS hubs_kicks (id INTEGER PRIMARY KEY AUTOINCREMENT, use
 CREATE INDEX IF NOT EXISTS acct_start ON radacct(acctstarttime);
 CREATE TABLE IF NOT EXISTS hubs_aliases (identifier TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS alias_user ON hubs_aliases(username);
+CREATE TABLE IF NOT EXISTS hubs_dnsdaily (day TEXT NOT NULL, username TEXT NOT NULL, domain TEXT NOT NULL,
+  category TEXT NOT NULL, hits INTEGER NOT NULL, PRIMARY KEY (day, username, domain));
+CREATE INDEX IF NOT EXISTS dns_user ON hubs_dnsdaily(username, day);
 CREATE TABLE IF NOT EXISTS hubs_branding (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hubs_registrations (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL, phone TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', mac TEXT NOT NULL DEFAULT '',
@@ -981,6 +984,9 @@ def vpn_rules(con) -> list[list[str]]:
     return cmds, hooks
 
 
+DNS_RETENTION_DAYS = 90   # browsing (domain) data kept this long; the guest terms say so
+
+
 def prune(site_id: str, postauth_days: int, acct_days: int) -> tuple[int, int]:
     """Retention: delete post-auth rows and CLOSED accounting rows older than N days."""
     con = site_db(site_id)
@@ -988,6 +994,7 @@ def prune(site_id: str, postauth_days: int, acct_days: int) -> tuple[int, int]:
         a = con.execute("DELETE FROM radpostauth WHERE authdate < datetime('now', ?)", (f"-{postauth_days} days",)).rowcount
         b = con.execute("DELETE FROM radacct WHERE acctstoptime IS NOT NULL AND CAST(acctstoptime AS INTEGER) < ?",
                         (now() - acct_days * 86400,)).rowcount
+        con.execute("DELETE FROM hubs_dnsdaily WHERE day < date('now', '+3 hours', ?)", (f"-{DNS_RETENTION_DAYS} days",))
     con.close()
     return a, b
 

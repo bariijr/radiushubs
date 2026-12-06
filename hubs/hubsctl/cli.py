@@ -605,6 +605,28 @@ def cmd_prune(a):
         out(f"{s['id']}: removed {n1} post-auth and {n2} closed accounting rows, {n3} old registration request(s)")
 
 
+def cmd_r2(a):
+    import getpass
+    from . import r2
+    if a.action == "set":
+        cfg = r2.load()
+        for k, label in (("account_id", "R2 account id"), ("bucket", "bucket name"), ("access_key", "access key id")):
+            v = os.environ.get("HUBS_R2_" + k.upper()) or input(f"{label} [{cfg.get(k, '')}]: ").strip()
+            cfg[k] = v or cfg.get(k, "")
+        v = os.environ.get("HUBS_R2_SECRET_KEY") or getpass.getpass("secret access key (hidden, blank = keep): ")
+        cfg["secret_key"] = v or cfg.get("secret_key", "")
+        r2.save(cfg)
+        out("saved (var/control/r2.json, mode 0600). Next: ./hubs r2 test")
+    elif a.action == "test":
+        out(r2.test())
+    elif a.action == "lifecycle":
+        r2.apply_lifecycle()
+        out(f"bucket rule set: dnslog/ objects expire after {core.DNS_RETENTION_DAYS} days")
+    else:
+        r = r2.push_dnslog()
+        out(f"uploaded {r['sent']} day file(s); {r['total']} on R2")
+
+
 def _container_exists(name: str) -> bool:
     return run(["docker", "inspect", name], check=False).returncode == 0
 
@@ -885,6 +907,10 @@ def main(argv=None):
     p = sp.add_parser("prune", help="retention: drop old post-auth (default 90d) and closed accounting (default 400d)")
     p.add_argument("--postauth-days", type=int, default=90); p.add_argument("--acct-days", type=int, default=400)
     p.set_defaults(fn=cmd_prune)
+
+    p = sp.add_parser("r2", help="Cloudflare R2 off-server copies: set | test | lifecycle | push")
+    p.add_argument("action", choices=["set", "test", "lifecycle", "push"])
+    p.set_defaults(fn=cmd_r2)
 
     p = sp.add_parser("config", help="show | set key=value ...")
     p.add_argument("action", choices=["show", "set"]); p.add_argument("pairs", nargs="*")

@@ -223,7 +223,8 @@ function useCode() {{
 <input name="username" value="$(username)" placeholder="Username" autocomplete="username" autocapitalize="off" autocorrect="off">
 <input name="password" type="password" placeholder="Password" autocomplete="current-password">
 <button type="submit">Sign in</button></form>
-{code_box}{links_html}"""
+{code_box}{links_html}
+<p class="foot">By signing in you agree that we record the websites (domains, not pages) you visit while connected, linked to your account, and keep this for {core.DNS_RETENTION_DAYS} days.</p>"""
     status = f"""<p>You are connected.</p>
 <table><tr><td>User</td><td>$(username)</td></tr><tr><td>Online</td><td>$(uptime)</td></tr>
 $(if session-time-left)<tr><td>Time left</td><td>$(session-time-left)</td></tr>$(endif)

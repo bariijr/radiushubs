@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from hubsctl import core, hotspot, identity, notify, ops, qr  # noqa: E402
 from platform_pages import PlatformMixin  # noqa: E402
 from tenant_pages import TenantMixin  # noqa: E402
+from browsing_pages import BrowsingMixin  # noqa: E402
 from public import PublicMixin  # noqa: E402
 from hubsctl.core import HubsError  # noqa: E402
 
@@ -102,12 +103,13 @@ input[type=checkbox]{padding:0}textarea{border:1px solid #d4d4d8;border-radius:1
 .stat span{color:var(--muted);font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
 .vgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.voucher{border:1px dashed #a1a1aa;border-radius:12px;padding:12px;text-align:center;background:#fff;break-inside:avoid}
 .voucher .qr{width:110px;margin:6px auto 0}.voucher .qr svg{width:100%;height:auto;display:block}.voucher b{display:block;font-family:ui-monospace,monospace;font-size:20px;letter-spacing:2px;margin:6px 0}.voucher span{font-size:12px;color:var(--muted)}
+@media(min-width:800px){.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}}
 textarea.code{width:100%;font-family:ui-monospace,monospace;font-size:12px}.logo-prev{max-height:80px;max-width:220px}
 @media print{header,.noprint,.tabs{display:none}main{margin:0;max-width:none}body{background:#fff}}
 """
 
 
-class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
+class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, BaseHTTPRequestHandler):
     server_version = "hubs-admin"
     sys_version = ""
 
@@ -351,6 +353,10 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
                     return self.voucher_print(sess, site, urllib.parse.unquote(parts[3]))
                 if len(parts) == 3 and parts[2] == "reports":
                     return self.reports_page(sess, site, qs)
+                if len(parts) == 3 and parts[2] == "browsing":
+                    return self.browsing_page(sess, site, qs)
+                if len(parts) == 3 and parts[2] == "browsing.csv":
+                    return self.browsing_csv(sess, site, qs)
                 if len(parts) == 3 and parts[2] == "sessions.csv":
                     return self.csv_download(sess, site, "report.sessions",
                                              ops.sessions_csv(site["id"], self.days(qs), qs.get("start", ""), qs.get("end", "")),
@@ -369,6 +375,8 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if path.startswith("/p/") and path.rstrip("/").endswith("/dnslog"):
+                return self.dns_ingest(path)  # router log upload: raw text body, token header
             f = self.form()
             if path.startswith("/p/"):
                 return self.pub_post(path, f)
@@ -403,6 +411,8 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
                 if parts[2:] == ["import"]:
                     return self.import_action(sess, site, f)
+                if parts[2] == "browsing":
+                    return self.browsing_action(sess, site, parts[2:], f)
                 return self.site_action(sess, site, parts[2:], f)
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
         except HubsError as ex:
@@ -890,7 +900,7 @@ the portal. A Hubs password is also generated (shown once) as a fallback login.<
         n = ops.pending_count(site["id"])
         items = [("users", "Users", ""), ("online", "Online now", "/online"),
                  ("registrations", f"Registrations ({n})" if n else "Registrations", "/registrations"),
-                 ("plans", "Plans", "/plans"), ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"),
+                 ("plans", "Plans", "/plans"), ("vouchers", "Vouchers", "/vouchers"), ("reports", "Reports", "/reports"), ("browsing", "Browsing", "/browsing"),
                  ("import", "Bulk import", "/import"), ("branding", "Login page", "/branding")]
         return '<nav class="tabs">' + "".join(
             f'<a class="{"on" if k == on else ""}" href="/site/{sid}{path}">{label}</a>' for k, label, path in items) + "</nav>"
