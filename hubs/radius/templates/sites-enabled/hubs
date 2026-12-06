@@ -68,6 +68,24 @@ server hubs {
 			}
 			reject
 		}
+		datacounter {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "data"
+			}
+			reject
+		}
+		logintime {
+			userlock = 1
+		}
+		if (userlock) {
+			update control {
+				&Tmp-String-2 := "window"
+			}
+			reject
+		}
 		pap
 	}
 
@@ -117,6 +135,16 @@ server hubs {
 			elsif (&control:Tmp-String-2 == "daily") {
 				update reply {
 					&Reply-Message := "Your time for today is used up. Try again tomorrow."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "data") {
+				update reply {
+					&Reply-Message := "Your data bundle is used up."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "window") {
+				update reply {
+					&Reply-Message := "This account can only be used during its allowed hours."
 				}
 			}
 			elsif (&control:Tmp-String-2 == "expired") {

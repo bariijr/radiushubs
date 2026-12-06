@@ -643,8 +643,11 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BrowsingMixin, PolicyMixin, B
                     core.audit(con, actor, "branding.save", sid, "logo" if logo else "")
                 return self.branding_page(sess, site, '<div class="flash ok">Saved. Re-run the install commands below on the router to update its login page.</div>')
             if parts == ["plans", "save"]:
+                data_mb = int(float(f.get("data_amount") or 0) * (1024 if f.get("data_unit") == "GB" else 1)) if (f.get("data_amount") or "").replace(".", "", 1).isdigit() else 0
                 name = ops.plan_save(sid, f.get("name", ""), f.get("label", ""), f.get("rate", ""),
-                                     f.get("daily_minutes") or 0, f.get("validity_hours") or 0)
+                                     f.get("daily_minutes") or 0, f.get("validity_hours") or 0, data_mb, f.get("price") or 0,
+                                     f.get("devices") or 1, f.get("window_days", ""), f.get("window_from", ""), f.get("window_to", ""),
+                                     f.get("burst", ""))
                 with core.tx(con):
                     core.audit(con, actor, "plan.save", sid, f"plan={name}")
                 return self.plans_page(sess, site, f'<div class="flash ok">Plan <b>{e(name)}</b> saved. It applies at each user\'s next login.</div>')
@@ -958,18 +961,33 @@ session (they can log in again); <b>Suspend</b> also disables the account. Re-en
                     f'<form method="post" action="/site/{sid}/plans/{n}/delete"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Delete</button></form>')
             rows.append(f"""<tr><td><b>{e(pl['label'])}</b><br><span class="muted">{n}</span></td><td>{e(ops.plan_describe(pl))}</td>
 <td class="num">{pl['users']}</td><td>{dele}</td></tr>""")
+        need = sorted({int(pl.get("devices") or 1) for pl in ops.plan_list(site["id"])} - {1})
+        prof = hotspot_prof = ""
+        if need:
+            base = core.get_site(core.control(), site["id"])["user_profile"]
+            cmds = "\n".join(f'/ip hotspot user profile add name={base}-d{n} shared-users={n} comment="hubs: {n} devices"' for n in need)
+            prof = (f'<p class="muted">Plans with more than one device need these router profiles (run once on the router; the base profile must already exist):</p>'
+                    f'<textarea readonly rows="{len(need) + 1}" class="code">{e(cmds)}</textarea>')
         body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "plans")}
 <table class="mb"><tr><th>Plan</th><th>Limits</th><th class="num">Accounts</th><th></th></tr>{''.join(rows)}</table>
 <div class="card"><h2>Add or change a plan</h2>
-<form method="post" action="/site/{sid}/plans/save" class="row"><input type="hidden" name="csrf" value="{csrf}">
-<input name="name" placeholder="id, e.g. guest-30m" required>
+<form method="post" action="/site/{sid}/plans/save"><input type="hidden" name="csrf" value="{csrf}">
+<p class="row"><input name="name" placeholder="id, e.g. guest-30m" required>
 <input name="label" placeholder="name, e.g. Guest 30 min">
-<input name="rate" placeholder="speed up/down, e.g. 512k/512k" pattern="[0-9]{{1,6}}[kM]/[0-9]{{1,6}}[kM]">
-<input name="daily_minutes" type="number" min="0" max="1440" placeholder="minutes per day (0 = no limit)">
+<input name="price" type="number" min="0" placeholder="price (optional)"></p>
+<p class="row"><input name="rate" placeholder="speed up/down, e.g. 512k/512k" pattern="[0-9]{{1,6}}[kM]/[0-9]{{1,6}}[kM]">
+<input name="burst" placeholder="burst speed, e.g. 2M/2M" pattern="[0-9]{{1,6}}[kM]/[0-9]{{1,6}}[kM]">
+<input name="devices" type="number" min="1" max="10" value="1" title="devices at the same time"> devices at once</p>
+<p class="row"><input name="daily_minutes" type="number" min="0" max="1440" placeholder="minutes per day (0 = no limit)">
 <input name="validity_hours" type="number" min="0" max="8760" placeholder="valid hours after first login (0 = no expiry)">
+<input name="data_amount" type="number" min="0" step="any" placeholder="total data (0 = no cap)"><select name="data_unit"><option>MB</option><option>GB</option></select></p>
+<p class="row">Allowed hours <input name="window_from" type="time"> to <input name="window_to" type="time">
+<select name="window_days"><option value="">every day</option><option value="Wk">Mon-Fri</option><option value="Wd">weekends</option></select> <span class="muted">(leave empty for any time)</span></p>
 <button>Save plan</button></form>
-<p class="muted">Same id = change that plan. Speed is upload/download (k = kbit/s, M = Mbit/s). Minutes per day reset at
-midnight. "Valid hours" counts from the first login (use 24 for a day pass). Changes apply from each user's next login.</p></div>"""
+<p class="muted">Same id = change that plan. Speed is upload/download (k = kbit/s, M = Mbit/s); a burst lets a connection go faster for a few seconds.
+Minutes per day reset at midnight. "Valid hours" counts from the first login (24 = a day pass). Total data counts everything the account has used since it
+was created (a voucher = its own bundle); a user over the cap is disconnected within about two minutes. Allowed hours are local time and must not cross midnight.
+Changes apply from each user's next login.</p>{prof}</div>"""
         self.page(f"{site['name']} · plans", body, sess)
 
     def vouchers_page(self, sess, site, flash=""):
@@ -978,7 +996,7 @@ midnight. "Valid hours" counts from the first login (use 24 for a day pass). Cha
         for b in ops.voucher_batches(site["id"]):
             bq = urllib.parse.quote(b["batch"], safe="")
             rows.append(f"""<tr><td><a href="/site/{sid}/vouchers/{bq}"><b>{e(b['batch'])}</b></a><br><span class="muted">{e(b['note'])}</span></td>
-<td>{e(b['plan'])}</td><td class="num">{b['total']}</td><td class="num">{b['used']}</td><td class="num">{b['disabled']}</td>
+<td>{e(b['plan'])}</td><td class="num">{b['total']}</td><td class="num">{b['used']}</td><td class="num">{b['disabled']}</td><td class="num">{f"{b['used'] * b['price']:,} / {b['total'] * b['price']:,}" if b['price'] else ""}</td>
 <td><a class="btn alt" href="/site/{sid}/vouchers/{bq}">Print</a>
 <form method="post" action="/site/{sid}/vouchers/{bq}/disable"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Disable unused</button></form></td></tr>""")
         body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "vouchers")}
@@ -989,7 +1007,7 @@ midnight. "Valid hours" counts from the first login (use 24 for a day pass). Cha
 <input name="note" placeholder="note, e.g. reception December"><button>Make codes</button></form>
 <p class="muted">Each code works on one device at a time and follows its plan (e.g. a plan with 24 valid hours = a day
 pass from the first login). On the login page the code is typed as both username and password.</p></div>
-<table><tr><th>Batch</th><th>Plan</th><th class="num">Codes</th><th class="num">Used</th><th class="num">Disabled</th><th></th></tr>
+<table><tr><th>Batch</th><th>Plan</th><th class="num">Codes</th><th class="num">Used</th><th class="num">Disabled</th><th class="num">Value used / total</th><th></th></tr>
 {''.join(rows) or '<tr><td colspan=6>No vouchers yet.</td></tr>'}</table>"""
         self.page(f"{site['name']} · vouchers", body, sess)
 

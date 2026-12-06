@@ -357,6 +357,10 @@ _SITE_COLUMNS = {"hubs_users": [("kind", "TEXT NOT NULL DEFAULT 'user'"),
 _SITE_COLUMNS["hubs_registrations"] = [("first_name", "TEXT NOT NULL DEFAULT ''"), ("middle_name", "TEXT NOT NULL DEFAULT ''"),
                                        ("last_name", "TEXT NOT NULL DEFAULT ''"), ("email", "TEXT NOT NULL DEFAULT ''")]
 _SITE_COLUMNS["hubs_kicks"] = [("typed", "TEXT NOT NULL DEFAULT ''")]
+_SITE_COLUMNS["hubs_plans"] = [("data_mb", "INTEGER NOT NULL DEFAULT 0"), ("price", "INTEGER NOT NULL DEFAULT 0"),
+                               ("devices", "INTEGER NOT NULL DEFAULT 1"), ("window_days", "TEXT NOT NULL DEFAULT ''"),
+                               ("window_from", "TEXT NOT NULL DEFAULT ''"), ("window_to", "TEXT NOT NULL DEFAULT ''"),
+                               ("burst", "TEXT NOT NULL DEFAULT ''")]
 _SITE_MIGRATED: set[str] = set()
 STANDARD_PLAN = "standard"
 PLAN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,23}$")
@@ -400,6 +404,19 @@ def site_db(site_id: str, create: bool = False) -> sqlite3.Connection:
     return con
 
 
+def _kbit(v: str) -> int:
+    return int(v[:-1]) * (1000 if v[-1] == "M" else 1)
+
+
+def rate_limit_value(rate: str, burst: str = "") -> str:
+    """MikroTik rate-limit string. With a burst: 'rx/tx burst-rx/burst-tx threshold-rx/threshold-tx 8/8'
+    (threshold = 3/4 of the normal rate, burst lasts 8 seconds)."""
+    if not (rate and burst):
+        return rate
+    thr = "/".join(f"{_kbit(x) * 3 // 4}k" for x in rate.split("/"))
+    return f"{rate} {burst} {thr} 8/8"
+
+
 def plan_group(plan: str) -> str:
     """RADIUS group for a plan. The standard plan keeps the original group name."""
     return DEFAULT_GROUP if plan == STANDARD_PLAN else f"plan-{plan}"
@@ -409,14 +426,20 @@ def _write_plan_group(con, plan: sqlite3.Row, user_profile: str, interim: int) -
     g = plan_group(plan["name"])
     con.execute("DELETE FROM radgroupcheck WHERE groupname=?", (g,))
     con.execute("DELETE FROM radgroupreply WHERE groupname=?", (g,))
-    checks = [("Simultaneous-Use", "1")]
+    devices = int(plan["devices"] or 1)
+    checks = [("Simultaneous-Use", str(devices))]
+    if plan["data_mb"]:
+        checks.append(("Hubs-Max-Data-MB", str(plan["data_mb"])))               # sqlcounter datacounter (total since account creation)
+    if plan["window_from"] and plan["window_to"]:
+        checks.append(("Login-Time", f"{plan['window_days'] or 'Al'}{plan['window_from']}-{plan['window_to']}"))
     if plan["daily_minutes"]:
         checks.append(("Max-Daily-Session", str(plan["daily_minutes"] * 60)))   # sqlcounter dailycounter
     if plan["validity_hours"]:
         checks.append(("Expire-After", str(plan["validity_hours"] * 3600)))     # sqlcounter expire_on_login
-    replies = [("Mikrotik-Group", user_profile), ("Acct-Interim-Interval", str(interim))]
+    # More than one device needs a router user profile with shared-users=N (Plans page prints the commands).
+    replies = [("Mikrotik-Group", user_profile if devices == 1 else f"{user_profile}-d{devices}"), ("Acct-Interim-Interval", str(interim))]
     if plan["rate"]:
-        replies.append(("Mikrotik-Rate-Limit", plan["rate"]))
+        replies.append(("Mikrotik-Rate-Limit", rate_limit_value(plan["rate"], plan["burst"])))
     for a, v in checks:
         con.execute("INSERT INTO radgroupcheck(groupname,attribute,op,value) VALUES(?,?,?,?)", (g, a, ":=", v))
     for a, v in replies:

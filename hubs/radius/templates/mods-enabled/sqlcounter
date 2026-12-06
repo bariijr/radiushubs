@@ -25,3 +25,16 @@ sqlcounter expire_on_login {
 	reset = never
 	query = "SELECT IFNULL(%l - MIN(acctstarttime), 0) FROM radacct WHERE username = '%{${key}}'"
 }
+
+# Hubs-Max-Data-MB: total data (upload + download, MB) the account may use since it was created.
+# Counted from accounting; enforced at login here and, for a session already running, by `./hubs reconcile`.
+sqlcounter datacounter {
+	sql_module_instance = sql
+	dialect = sqlite
+	counter_name = Hubs-Data-Used-MB
+	check_name = Hubs-Max-Data-MB
+	reply_name = Hubs-Data-Left-MB   # internal only (never sent to the router); stops the default Session-Timeout reply
+	key = User-Name
+	reset = never
+	query = "SELECT IFNULL(SUM(IFNULL(acctinputoctets,0) + IFNULL(acctoutputoctets,0)), 0) / 1048576 FROM radacct WHERE username = '%{${key}}'"
+}

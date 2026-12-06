@@ -670,6 +670,13 @@ def cmd_reconcile(a):
                 print("hubs: vpn-link problems: " + "; ".join(probs), file=sys.stderr)
         except HubsError as ex:
             print(f"hubs: vpn-link: {ex}", file=sys.stderr)
+    for s in core.sites(con):
+        try:
+            n = ops.enforce_data_caps(s["id"])
+            if n:
+                core.audit(con, "reconcile", "data-cap.disconnect", s["id"], f"sessions={n}")
+        except HubsError:
+            pass
     send_kicks(con, cfg)
     if a.close_stale:
         for s in core.sites(con):

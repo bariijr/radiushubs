@@ -1,1 +1,4 @@
 $INCLUDE /usr/share/freeradius/dictionary
+# Hubs plan counters (internal attributes, never sent to the router)
+ATTRIBUTE	Hubs-Max-Data-MB	4001	integer
+ATTRIBUTE	Hubs-Data-Left-MB	4003	integer

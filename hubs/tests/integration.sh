@@ -69,7 +69,8 @@ sleep 2
 
 echo "== users (same username at both sites, different passwords)"
 for u in pilot1 pilot2 guest-a guest-b guest1 02:AA:BB:CC:DD:01 02:AA:BB:CC:DD:03; do "$HUBS/hubs" user delete am-electrical $u >/dev/null 2>&1; done
-python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM radacct WHERE username IN ('guest1','pilot2') OR username GLOB '[1-9]*'\"); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" 2>/dev/null || true
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"DELETE FROM radacct WHERE username IN ('guest1','pilot2') OR username IN ('bundle1','office1','allday1') OR username GLOB '[1-9]*'\"); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" 2>/dev/null || true
+rm -f "$HUBS_VAR"/sites/*/db/policy.json "$HUBS_VAR"/sites/*/db/dnslog.token
 "$HUBS/hubs" user delete site-2 pilot1 >/dev/null 2>&1
 "$HUBS/hubs" sessions am-electrical --close-stale 0 >/dev/null
 P1=$(head -c 30 /dev/urandom | base64 | tr -dc a-z0-9 | head -c 10)x1
@@ -227,6 +228,34 @@ check "voucher: rate limit from its plan" grep -q 'Mikrotik-Rate-Limit = "2M/2M"
 check "accounting: voucher first used 2 h ago" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gstop "$V2" v2-$(date +%s) 2 60 "Event-Timestamp = $(( $(date +%s) - 7200 )),")")" = ACCT_OK
 check "voucher: refused once its validity has run out" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap "$V2" "$V2")")" = REJECT
 check "voucher list shows the batch with 1 used" bash -c "'$HUBS/hubs' voucher list am-electrical | grep -q 'total=2 *used=1'"
+
+echo "== plan engine: data cap, burst, devices at once, allowed hours, price"
+H=$(TZ=Africa/Dar_es_Salaam date +%H | sed 's/^0//')
+if [ "$H" -le 20 ]; then OFFFROM=$(printf '%02d:00' $((H+2))); OFFTO=$(printf '%02d:00' $((H+3))); else OFFFROM=00:00; OFFTO=00:01; fi
+HUBS_VAR="$HUBS_VAR" python3 - <<PY
+import sys; sys.path.insert(0, '$HUBS')
+from hubsctl import ops
+ops.plan_save('am-electrical', 'bundle', 'Bundle', '1M/1M', 0, 0, data_mb=1, price=5000, devices=2, burst='2M/2M')
+ops.plan_save('am-electrical', 'office', 'Office hours', '', 0, 0, window_from='$OFFFROM', window_to='$OFFTO', window_days='Al')
+ops.plan_save('am-electrical', 'allday', 'All day', '', 0, 0, window_from='00:00', window_to='23:59')
+PY
+echo "Bundle-pass-1" | "$HUBS/hubs" user add am-electrical bundle1 --plan bundle --password-stdin >/dev/null
+echo "Office-pass-1" | "$HUBS/hubs" user add am-electrical office1 --plan office --password-stdin >/dev/null
+echo "Allday-pass-1" | "$HUBS/hubs" user add am-electrical allday1 --plan allday --password-stdin >/dev/null
+O=$(rmsg "$(pap bundle1 Bundle-pass-1)")
+check "bundle plan: accepted with burst rate limit" grep -q 'Mikrotik-Rate-Limit = "1M/1M 2M/2M 750k/750k 8/8"' <<<"$O"
+check "bundle plan: two devices use the -d2 router profile" grep -Eq 'Mikrotik-Group = ".*-d2"' <<<"$O"
+O=$(rmsg "$(pap office1 Office-pass-1)")
+check "outside allowed hours: refused with a clear message" grep -q "allowed hours" <<<"$O"
+O=$(rmsg "$(pap allday1 Allday-pass-1)")
+check "inside allowed hours: accepted" grep -q "Access-Accept" <<<"$O"
+gbig(){ echo "Acct-Status-Type = $2, User-Name = \"bundle1\", Acct-Session-Id = \"$1\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:0b\", Framed-IP-Address = 192.168.88.71, Acct-Session-Time = 60, Acct-Input-Octets = 300000, Acct-Output-Octets = 1500000, $MA"; }
+check "accounting: bundle user is mid-session over the cap" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(gbig cap-$(date +%s) Interim-Update)")" = ACCT_OK
+O=$(rmsg "$(pap bundle1 Bundle-pass-1)")
+check "data cap used up: login refused with a clear message" grep -q "data bundle is used up" <<<"$O"
+"$HUBS/hubs" reconcile --quiet >/dev/null 2>&1
+check "data cap used up: the running session is queued for disconnect" bash -c "'$HUBS/hubs' audit --limit 40 | grep -q 'data-cap.disconnect'"
+check "plans list shows price, devices and burst" bash -c "'$HUBS/hubs' plan list am-electrical | grep bundle | grep -q 'price 5,000' && '$HUBS/hubs' plan list am-electrical | grep bundle | grep -q '2 devices'"
 
 echo "== monitoring and disconnect (RADIUS Disconnect-Request to the router)"
 docker exec hubstest_nas1 rm -f /tmp/coa

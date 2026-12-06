@@ -1,0 +1,5 @@
+# Login-Time (plan "allowed hours"): refuse logins outside the window and cap Session-Timeout at its end.
+# Times are local to the container (TZ Africa/Dar_es_Salaam).
+logintime {
+	minimum_timeout = 60
+}
