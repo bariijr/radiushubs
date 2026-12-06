@@ -17,25 +17,57 @@ server hubs {
 	}
 
 	authorize {
-		# Usernames: strict charset; anything else is rejected before SQL.
-		if (!&User-Name || &User-Name !~ /^[A-Za-z0-9._@:-]{1,64}$/) {
+		# Usernames: strict charset (no quotes or spaces, so the lookups below are injection-safe).
+		if (!&User-Name || &User-Name !~ /^[A-Za-z0-9._@:+-]{1,64}$/) {
+			update control {
+				&Tmp-String-2 := "nouser"
+			}
 			reject
 		}
 		# Device accounts (MAC sign-in): only valid from the device with that MAC.
 		# Stops someone typing a staff device's MAC into the login page on a phone.
 		if (&User-Name =~ /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) {
 			if (!&Calling-Station-Id || "%{toupper:%{Calling-Station-Id}}" != "%{User-Name}") {
+				update control {
+					&Tmp-String-2 := "device"
+				}
 				reject
 			}
 		}
+		# People may sign in with phone or email: map it to the account's username.
+		hubs_alias
 		chap
 		sql
 		if (notfound) {
+			update control {
+				&Tmp-String-2 := "nouser"
+			}
 			reject
 		}
+		if (&control:Auth-Type == Reject) {
+			update control {
+				&Tmp-String-2 := "disabled"
+			}
+		}
 		# Plan limits: daily minutes and validity after first login (no-ops when the plan has none).
-		dailycounter
-		expire_on_login
+		dailycounter {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "daily"
+			}
+			reject
+		}
+		expire_on_login {
+			reject = 1
+		}
+		if (reject) {
+			update control {
+				&Tmp-String-2 := "expired"
+			}
+			reject
+		}
 		pap
 	}
 
@@ -49,6 +81,11 @@ server hubs {
 	}
 
 	preacct {
+		# Keep what the person typed (phone/email/username) for disconnects, then use the account username.
+		update request {
+			&Tmp-String-1 := "%{User-Name}"
+		}
+		hubs_alias
 		update request {
 			&Acct-Unique-Session-Id := "%{md5:%{User-Name},%{Acct-Session-Id},%{Packet-Src-IP-Address},%{NAS-Port-ID},%{NAS-Port}}"
 		}
@@ -66,6 +103,37 @@ server hubs {
 		sql
 		Post-Auth-Type REJECT {
 			sql
+			# Plain-language reason, shown by the HotSpot login page.
+			if (&control:Tmp-String-2 == "nouser") {
+				update reply {
+					&Reply-Message := "Username not found. Check your username, phone or email, and your password."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "disabled") {
+				update reply {
+					&Reply-Message := "This account is disabled. Please contact the reception."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "daily") {
+				update reply {
+					&Reply-Message := "Your time for today is used up. Try again tomorrow."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "expired") {
+				update reply {
+					&Reply-Message := "This account or code has expired."
+				}
+			}
+			elsif (&control:Tmp-String-2 == "device") {
+				update reply {
+					&Reply-Message := "This device cannot sign in with that name."
+				}
+			}
+			else {
+				update reply {
+					&Reply-Message := "Wrong password. Check it and try again."
+				}
+			}
 		}
 	}
 }

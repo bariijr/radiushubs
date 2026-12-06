@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 
+from . import core, identity
 from .core import (MAC_RE, HubsError, PLAN_RE, RATE_RE, STANDARD_PLAN, _insert_user, _set_password, canonical_username,
                    now, refresh_site_policy, site_db, tx, user_add, validate_user_password)
 
@@ -169,11 +170,12 @@ def request_kick(site_id: str, username: str, actor: str) -> int:
     username = canonical_username(username)
     con = site_db(site_id)
     with tx(con):
-        sess = con.execute("SELECT acctsessionid, framedipaddress FROM radacct WHERE username=? AND acctstoptime IS NULL",
-                           (username,)).fetchall()
+        sess = con.execute("""SELECT acctsessionid, framedipaddress, IFNULL(connectinfo_start,'') FROM radacct
+                              WHERE username=? AND acctstoptime IS NULL""", (username,)).fetchall()
         for s in sess:
-            con.execute("INSERT INTO hubs_kicks(username,acctsessionid,framedip,requested_by,created_at) VALUES(?,?,?,?,?)",
-                        (username, s[0], s[1], actor, now()))
+            # the router knows the session by what the person typed (username, phone or email)
+            con.execute("INSERT INTO hubs_kicks(username,acctsessionid,framedip,requested_by,created_at,typed) VALUES(?,?,?,?,?,?)",
+                        (username, s[0], s[1], actor, now(), s[2] if s[2] != username and core.USERNAME_RE.match(s[2]) else ""))
     con.close()
     return len(sess)
 
@@ -285,48 +287,40 @@ def human_secs(s: int) -> str:
 
 # --------------------------------------------------------------------------- self-registration
 
-PHONE_RE = re.compile(r"^\+?[0-9][0-9 ()-]{7,18}$")
-NAME_RE = re.compile(r"^[^\x00-\x1f<>]{2,60}$")
 MAX_PENDING = 50
 
 
-def normalize_phone(raw: str) -> str:
-    """'+255 712 345 678', '0712345678', '255712345678' -> '255712345678' (Tanzania default)."""
-    raw = (raw or "").strip()
-    if not PHONE_RE.match(raw):
-        raise HubsError("enter a valid phone number, e.g. 0712 345 678")
-    d = re.sub(r"\D", "", raw)
-    if d.startswith("0") and len(d) == 10:
-        d = "255" + d[1:]
-    if not 9 <= len(d) <= 15:
-        raise HubsError("enter a valid phone number, e.g. 0712 345 678")
-    return d
-
-
-def suggest_username(phone: str) -> str:
-    return "0" + phone[3:] if phone.startswith("255") and len(phone) == 12 else phone
-
-
-def register(site_id: str, name: str, phone: str, note: str = "", mac: str = "") -> str:
-    """Store a pending request. Returns the secret status token (only its hash is stored)."""
-    name = (name or "").strip()
-    if not NAME_RE.match(name):
-        raise HubsError("enter your name (2-60 characters)")
-    phone = normalize_phone(phone)
+def register(site_id: str, first: str, middle: str, last: str, phone: str = "", email: str = "",
+             note: str = "", mac: str = "") -> str:
+    """Store a pending request. Needs first + last name and a phone and/or an email.
+    Returns the secret status token (only its hash is stored)."""
+    first, middle, last = (identity.clean_name(first, "First name", True), identity.clean_name(middle, "Middle name"),
+                           identity.clean_name(last, "Last name", True))
+    phone = identity.normalize_phone(phone) if (phone or "").strip() else ""
+    email = identity.normalize_email(email) if (email or "").strip() else ""
+    if not phone and not email:
+        raise HubsError("enter a phone number or an email (or both)")
     note = re.sub(r"[\x00-\x1f<>]", "", note or "").strip()[:100]
     mac = canonical_username(mac) if mac else ""
     if mac and not MAC_RE.match(mac):
         mac = ""
     token = secrets.token_urlsafe(24)
     con = site_db(site_id)
-    with tx(con):
-        if con.execute("SELECT COUNT(*) FROM hubs_registrations WHERE status='pending'").fetchone()[0] >= MAX_PENDING:
-            raise HubsError("registration is busy right now; please ask the reception")
-        if con.execute("SELECT 1 FROM hubs_registrations WHERE phone=? AND status='pending'", (phone,)).fetchone():
-            raise HubsError("this phone number already has a request waiting for approval")
-        con.execute("""INSERT INTO hubs_registrations(token_hash,name,phone,note,mac,created_at) VALUES(?,?,?,?,?,?)""",
-                    (_th(token), name, phone, note, mac, now()))
-    con.close()
+    try:
+        with tx(con):
+            if con.execute("SELECT COUNT(*) FROM hubs_registrations WHERE status='pending'").fetchone()[0] >= MAX_PENDING:
+                raise HubsError("registration is busy right now; please ask the reception")
+            for col, val in (("phone", phone), ("email", email)):
+                if val and con.execute(f"SELECT 1 FROM hubs_registrations WHERE {col}=? AND status='pending'", (val,)).fetchone():
+                    raise HubsError(f"this {col} already has a request waiting for approval")
+            for ident in ([phone] if phone else []) + ([email] if email else []):
+                if con.execute("SELECT 1 FROM hubs_aliases WHERE identifier=?", (ident,)).fetchone():
+                    raise HubsError("you already have an account: sign in, or ask the reception to reset your password")
+            con.execute("""INSERT INTO hubs_registrations(token_hash,name,first_name,middle_name,last_name,phone,email,note,mac,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (_th(token), identity.display_name(first, middle, last), first, middle, last, phone, email, note, mac, now()))
+    finally:
+        con.close()
     return token
 
 
@@ -375,16 +369,57 @@ def approve(site_id: str, reg_id: int, username: str, plan: str, actor: str) -> 
     con.close()
     if not r or r["status"] != "pending":
         raise HubsError("this request is no longer pending")
-    username = canonical_username(username or suggest_username(r["phone"]))
-    if MAC_RE.match(username):
-        raise HubsError("choose a username, not a MAC address")
-    pw = user_add(site_id, username, None, f"{r['name']} · {r['phone']} (self-registered)"[:200], plan)
+    username, pw = person_add(site_id, first=r["first_name"], middle=r["middle_name"], last=r["last_name"],
+                              phone=r["phone"], email=r["email"], username=username, plan=plan,
+                              note=f"self-registered{' · ' + r['note'] if r['note'] else ''}")
     con = site_db(site_id)
     with tx(con):
         con.execute("""UPDATE hubs_registrations SET status='approved', username=?, pw_once=?, decided_at=?, decided_by=?
                        WHERE id=?""", (username, pw, now(), actor, reg_id))
     con.close()
     return username, pw
+
+
+def person_add(site_id: str, first: str, last: str, middle: str = "", phone: str = "", email: str = "",
+               username: str = "", password: str | None = None, plan: str = STANDARD_PLAN, note: str = "") -> tuple[str, str]:
+    """A named person's account. Username defaults to first letter + surname. Returns (username, password)."""
+    first, last = identity.clean_name(first, "First name", True), identity.clean_name(last, "Last name", True)
+    phone, email = (phone or "").strip(), (email or "").strip()
+    if not phone and not email:
+        raise HubsError("enter a phone number or an email (or both)")
+    pw = core.validate_user_password(password) if password else core.gen_password()
+    con = site_db(site_id)
+    try:
+        with tx(con):
+            taken = lambda u: bool(con.execute("SELECT 1 FROM hubs_users WHERE username=?", (u,)).fetchone()
+                                   or con.execute("SELECT 1 FROM hubs_aliases WHERE identifier=?", (u,)).fetchone())
+            username = (username or "").strip()
+            if username:
+                username = identity.username_ok_for_people(username)
+                if taken(username):
+                    raise HubsError(f"username '{username}' is already taken at this site")
+            else:
+                username = identity.suggest_username(first, last, taken)
+            plan = core._require_plan(con, plan)
+            _insert_user(con, username, pw, note, plan, "user")
+            identity.set_identity(con, username, first, middle, last, phone, email)
+    finally:
+        con.close()
+    return username, pw
+
+
+def person_update(site_id: str, username: str, first: str, middle: str, last: str, phone: str, email: str) -> None:
+    con = site_db(site_id)
+    try:
+        with tx(con):
+            u = con.execute("SELECT kind FROM hubs_users WHERE username=?", (username,)).fetchone()
+            if not u:
+                raise HubsError(f"no user '{username}'")
+            if u["kind"] != "user":
+                raise HubsError("devices and codes have no personal details")
+            identity.set_identity(con, username, first, middle, last, phone, email)
+    finally:
+        con.close()
 
 
 def reject(site_id: str, reg_id: int, reason: str, actor: str) -> None:
@@ -412,18 +447,21 @@ def prune_registrations(site_id: str, days: int = 90) -> int:
 
 def change_password(site_id: str, username: str, current: str, new: str) -> None:
     """Wi-Fi user changes their own password. Only normal user accounts (not devices or codes)."""
-    username = (username or "").strip()
+    typed = (username or "").strip()
     validate_user_password(new or "")
     if new == current:
         raise HubsError("the new password must be different")
     con = site_db(site_id)
     with tx(con):
+        username = identity.resolve_login(con, typed) or typed
         u = con.execute("SELECT kind, status FROM hubs_users WHERE username=?", (username,)).fetchone()
         pw = con.execute("SELECT value FROM radcheck WHERE username=? AND attribute='Cleartext-Password'", (username,)).fetchone()
-        ok = bool(u and pw and u["kind"] == "user" and u["status"] == "active"
-                  and hmac.compare_digest((pw[0] or "").encode(), (current or "").encode()))
-        if not ok:
-            raise HubsError("username or current password is wrong")
+        if not u or u["kind"] != "user":
+            raise HubsError("Username, phone or email not found. Check it and your current password.")
+        if u["status"] != "active":
+            raise HubsError("This account is disabled. Please contact the reception.")
+        if not (pw and hmac.compare_digest((pw[0] or "").encode(), (current or "").encode())):
+            raise HubsError("Wrong current password.")
         _set_password(con, username, new)
         con.execute("UPDATE hubs_users SET updated_at=? WHERE username=?", (now(), username))
     con.close()

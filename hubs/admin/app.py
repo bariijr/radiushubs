@@ -23,13 +23,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from hubsctl import core, hotspot, ops  # noqa: E402
+from hubsctl import core, hotspot, identity, notify, ops  # noqa: E402
+from platform_pages import PlatformMixin  # noqa: E402
+from tenant_pages import TenantMixin  # noqa: E402
 from public import PublicMixin  # noqa: E402
 from hubsctl.core import HubsError  # noqa: E402
 
 SECURE = os.environ.get("HUBS_COOKIE_SECURE", "1") == "1"
 COOKIE = "__Host-hubs" if SECURE else "hubs_session"
-SESSION_TTL = 8 * 3600
 LOCK_AFTER, LOCK_SECONDS = 5, 15 * 60
 IP_WINDOW, IP_MAX = 15 * 60, 20
 PORT = int(os.environ.get("HUBS_ADMIN_PORT", "8080"))
@@ -46,11 +47,13 @@ _ip_hits: dict[str, list[float]] = {}
 _ip_lock = threading.Lock()
 
 
-def ip_limited(ip: str) -> bool:
+def ip_limited(ip: str, count: bool = False) -> bool:
+    """True when this address has had too many FAILED sign-ins in the window. Successful sign-ins never count."""
     t = time.time()
     with _ip_lock:
         hits = [h for h in _ip_hits.get(ip, []) if t - h < IP_WINDOW]
-        hits.append(t)
+        if count:
+            hits.append(t)
         _ip_hits[ip] = hits
         if len(_ip_hits) > 10000:
             _ip_hits.clear()
@@ -104,7 +107,7 @@ textarea.code{width:100%;font-family:ui-monospace,monospace;font-size:12px}.logo
 """
 
 
-class App(PublicMixin, BaseHTTPRequestHandler):
+class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
     server_version = "hubs-admin"
     sys_version = ""
 
@@ -170,19 +173,52 @@ class App(PublicMixin, BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ auth
     def session(self):
+        """Current admin session, or None. Enforces the idle and maximum lifetimes live (Settings page);
+        why a session ended is kept in self.ended for the login page."""
+        self.ended = None
         c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
         if COOKIE not in c:
             return None
         th = hashlib.sha256(c[COOKIE].value.encode()).hexdigest()
         con = self.db()
-        r = con.execute("""SELECT s.csrf, a.username, a.role, a.sites FROM admin_sessions s
-                           JOIN admins a ON a.username=s.username
-                           WHERE s.token_hash=? AND s.expires_at>? AND a.disabled=0""", (th, core.now())).fetchone()
-        con.close()
-        if not r:
-            return None
-        return {"user": r["username"], "role": r["role"], "csrf": r["csrf"], "token_hash": th,
-                "sites": None if r["role"] == "platform" else [s for s in r["sites"].split(",") if s]}
+        try:
+            r = con.execute("""SELECT s.csrf, s.created_at, s.last_seen, a.username, a.role, a.sites, a.tenant
+                               FROM admin_sessions s JOIN admins a ON a.username=s.username
+                               WHERE s.token_hash=? AND a.disabled=0""", (th,)).fetchone()
+            if not r:
+                return None
+            t = core.now()
+            idle, maxh = core.session_limits(con, r["role"])
+            seen = r["last_seen"] or r["created_at"]
+            if t - seen > idle * 60:
+                self.ended = f"You were signed out after {idle} minutes without activity."
+            elif t - r["created_at"] > maxh * 3600:
+                self.ended = f"Your session reached its {maxh} hour limit. Please sign in again."
+            if self.ended:
+                return None  # the row stays as a marker: no silent portal re-login while this cookie is held
+            if t - seen >= 30:
+                con.execute("UPDATE admin_sessions SET last_seen=? WHERE token_hash=?", (t, th))
+            if r["role"] == "platform":
+                sites = None
+            elif r["tenant"]:
+                sites = [x["id"] for x in con.execute("SELECT id FROM sites WHERE tenant_id=?", (r["tenant"],))]
+            else:
+                sites = [x for x in r["sites"].split(",") if x]
+            return {"user": r["username"], "role": r["role"], "csrf": r["csrf"], "token_hash": th, "sites": sites,
+                    "tenant": r["tenant"]}
+        finally:
+            con.close()
+
+    def start_session(self, con, username, role, via):
+        """Insert a session row (caller holds a transaction) and return (token, cookie max-age)."""
+        t = core.now()
+        _, maxh = core.session_limits(con, role)
+        token = secrets.token_urlsafe(32)
+        con.execute("DELETE FROM admin_sessions WHERE expires_at<?", (t,))
+        con.execute("INSERT INTO admin_sessions(token_hash,username,csrf,created_at,expires_at,last_seen) VALUES(?,?,?,?,?,?)",
+                    (hashlib.sha256(token.encode()).hexdigest(), username, secrets.token_urlsafe(24), t, t + maxh * 3600, t))
+        core.audit(con, f"web:{username}", "admin.login", None, f"via={via} ip={self.client_ip()}")
+        return token, maxh * 3600
 
     def portal_user(self):
         """Username asserted by the portal gate, or None."""
@@ -200,7 +236,7 @@ class App(PublicMixin, BaseHTTPRequestHandler):
         if not u:
             return False
         con = self.db()
-        r = con.execute("SELECT disabled FROM admins WHERE username=?", (u,)).fetchone()
+        r = con.execute("SELECT disabled, role FROM admins WHERE username=?", (u,)).fetchone()
         if not r or r["disabled"]:
             con.close()
             self.page("No Hubs access", f'<div class="card"><h2>No Hubs access</h2><p>You are signed in to Insider Apps as '
@@ -208,14 +244,11 @@ class App(PublicMixin, BaseHTTPRequestHandler):
                       f'<code>./hubs admin add {e(u)}</code>.</p><p><a class="btn alt" href="{e(PORTAL_URL)}">Back to Insider Apps</a></p></div>',
                       code=403)
             return True
-        token, t = secrets.token_urlsafe(32), core.now()
         with core.tx(con):
-            con.execute("INSERT INTO admin_sessions(token_hash,username,csrf,created_at,expires_at) VALUES(?,?,?,?,?)",
-                        (hashlib.sha256(token.encode()).hexdigest(), u, secrets.token_urlsafe(24), t, t + SESSION_TTL))
-            core.audit(con, f"web:{u}", "admin.login", None, f"via=portal ip={self.client_ip()}")
+            token, age = self.start_session(con, u, r["role"], "portal")
         con.close()
         safe = path if path.startswith("/") and not path.startswith("//") else "/"
-        self.redirect(safe, {"Set-Cookie": self.cookie(token, SESSION_TTL)})
+        self.redirect(safe, {"Set-Cookie": self.cookie(token, age)})
         return True
 
     def scoped_sites(self, sess):
@@ -244,7 +277,7 @@ class App(PublicMixin, BaseHTTPRequestHandler):
     def page(self, title, body, sess=None, code=200):
         nav = ""
         if sess:
-            audit = '<a href="/admins">Admins</a><a href="/audit">Audit</a>' if sess["role"] == "platform" else ""
+            audit = '<a href="/tenants">Tenants</a><a href="/admins">Admins</a><a href="/notifications">Notifications</a><a href="/settings">Settings</a><a href="/audit">Audit</a>' if sess["role"] == "platform" else (f'<a href="/tenants/{e(sess["tenant"])}">My portal</a>' if sess.get("tenant") else "")
             nav = (f'<a href="{e(PORTAL_URL)}">Insider Apps</a><a href="/">Sites</a>{audit}<span class="sp"></span><span class="muted" style="color:#ccc">'
                    f'{e(sess["user"])} · {e(sess["role"])}</span>'
                    f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{e(sess["csrf"])}">'
@@ -265,24 +298,36 @@ class App(PublicMixin, BaseHTTPRequestHandler):
                 return self.send(200, CSS, "text/css")
             if path.startswith("/p/"):  # public pages: never the admin session or portal headers
                 return self.pub_get(path, dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query)))
+            qs0 = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+            tr = self.tenant_resolve(path.strip("/").split("/") if path.strip("/") else [])
+            if tr:
+                return self.tenant_get(tr[0], tr[1], qs0)
             sess = self.session()
             if sess and self.portal_user() and self.portal_user() != sess["user"]:
                 sess = None  # portal user changed: do not keep the other admin's session
-            if not sess and path != "/login" and self.portal_sign_in(self.path):
+            resume = "resume=1" in (urllib.parse.urlparse(self.path).query or "")
+            if not sess and not self.ended and path != "/login" and self.portal_sign_in(self.path):
                 return
             if path == "/login":
-                if not sess and self.portal_sign_in("/"):
+                if not sess and (resume or not self.ended) and self.portal_sign_in("/"):
                     return
-                return self.login_page()
+                return self.login_page(self.ended or "", resume_link=bool(self.ended and self.portal_user()))
             if not sess:
                 return self.redirect("/login")
             if path == "/":
                 return self.dashboard(sess)
-            if path in ("/audit", "/admins", "/sites/new"):
+            if path in ("/audit", "/admins", "/sites/new", "/settings", "/notifications"):
                 if sess["role"] != "platform":
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
-                return {"/audit": self.audit_page, "/admins": self.admins_page, "/sites/new": self.new_site_page}[path](sess)
+                return {"/audit": self.audit_page, "/admins": self.admins_page, "/sites/new": self.new_site_page,
+                        "/settings": self.settings_page, "/notifications": self.notify_page}[path](sess)
             parts = path.strip("/").split("/")
+            if parts[0] == "tenants":
+                if len(parts) == 1 and sess["role"] == "platform":
+                    return self.tenants_page(sess)
+                if len(parts) == 2:
+                    return self.tenant_edit_page(sess, parts[1])
+                return self.page("Not found", "<p>Not found.</p>", sess, 404)
             if len(parts) >= 2 and parts[0] == "site":
                 site = self.require_site(sess, parts[1])
                 if not site:
@@ -327,11 +372,16 @@ class App(PublicMixin, BaseHTTPRequestHandler):
             f = self.form()
             if path.startswith("/p/"):
                 return self.pub_post(path, f)
+            tr = self.tenant_resolve(path.strip("/").split("/") if path.strip("/") else [])
+            if tr:
+                if not self.pub_origin_ok():
+                    return self.tenant_page(tr[0], "Please try again", "<p>The form expired. Reload the page and try again.</p>", 403)
+                return self.tenant_post(tr[0], tr[1], f)
             if path == "/login":
                 return self.login(f)
             sess = self.session()
             if not sess:
-                return self.redirect("/login")
+                return self.login_page(self.ended or "", resume_link=bool(self.ended and self.portal_user())) if self.ended else self.redirect("/login")
             if not self.check_csrf(sess, f):
                 return self.page("Forbidden", '<div class="flash">Form expired. Go back, reload and try again.</div>', sess, 403)
             if path == "/logout":
@@ -340,10 +390,13 @@ class App(PublicMixin, BaseHTTPRequestHandler):
                 con.close()
                 return self.redirect("/login", {"Set-Cookie": self.cookie("", 0)})
             parts = path.strip("/").split("/")
-            if parts[0] in ("sites", "admins"):
+            if parts[0] == "tenants":
+                return self.tenants_action(sess, parts, f)
+            if parts[0] in ("sites", "admins", "settings", "notifications"):
                 if sess["role"] != "platform":
                     return self.page("Not found", "<p>Not found.</p>", sess, 404)
-                return self.sites_action(sess, parts, f) if parts[0] == "sites" else self.admins_action(sess, parts, f)
+                return {"sites": self.sites_action, "admins": self.admins_action, "settings": self.settings_action,
+                        "notifications": self.notify_action}[parts[0]](sess, parts, f)
             if len(parts) >= 3 and parts[0] == "site":
                 site = self.require_site(sess, parts[1])
                 if not site:
@@ -364,43 +417,49 @@ class App(PublicMixin, BaseHTTPRequestHandler):
         attrs = f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
         return attrs + ("; Secure" if SECURE else "")
 
-    def login_page(self, msg=""):
+    def login_page(self, msg="", resume_link=False):
         flash = f'<div class="flash">{e(msg)}</div>' if msg else ""
-        self.page("Sign in", f"""<div class="login">{flash}<div class="card"><h2>Sign in</h2>
+        resume = '<p><a class="btn alt" href="/login?resume=1">Continue with Insider Apps</a></p>' if resume_link else ""
+        self.page("Sign in", f"""<div class="login">{flash}<div class="card"><h2>Sign in</h2>{resume}
 <form method="post" action="/login"><label>Username<input name="username" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <button>Sign in</button></form></div></div>""", code=401 if msg else 200)
 
-    def login(self, f):
+    def login(self, f, tenant=None):
         ip = self.client_ip()
+        if not self.pub_origin_ok():
+            return self.login_page("The form expired. Reload and try again.")
+        fail = (lambda m: self.tenant_login_page(tenant, m)) if tenant else self.login_page
         if ip_limited(ip):
-            return self.login_page("Too many attempts. Wait 15 minutes.")
+            return fail("Too many attempts. Wait 15 minutes.")
         u, pw = f.get("username", "").strip().lower(), f.get("password", "")
         con = self.db()
         r = con.execute("SELECT * FROM admins WHERE username=?", (u,)).fetchone()
         t = core.now()
-        if r and r["locked_until"] > t:
+        if tenant and r and r["tenant"] != tenant["id"]:
+            r = None  # a tenant's sign-in page only knows that tenant's admins
+        if not r or r["disabled"]:
+            core.verify_admin_password(pw, core.DUMMY_HASH)  # same timing as a real check
             con.close()
-            return self.login_page("Account temporarily locked. Try later.")
-        good = core.verify_admin_password(pw, r["pw_hash"] if r else core.DUMMY_HASH) and r and not r["disabled"]
-        if not good:
-            if r:
-                with core.tx(con):
-                    failed = r["failed"] + 1
-                    con.execute("UPDATE admins SET failed=?, locked_until=? WHERE username=?",
-                                (failed, t + LOCK_SECONDS if failed >= LOCK_AFTER else 0, u))
-                    core.audit(con, f"web:{u}", "admin.login-failed", None, f"ip={ip}")
+            ip_limited(ip, count=True)
+            return fail("Username not found. Check it and your password.")
+        if r["locked_until"] > t:
             con.close()
-            return self.login_page("Wrong username or password.")
-        token = secrets.token_urlsafe(32)
+            return fail("This account is locked after too many wrong passwords. Try again later.")
+        if not core.verify_admin_password(pw, r["pw_hash"]):
+            with core.tx(con):
+                failed = r["failed"] + 1
+                con.execute("UPDATE admins SET failed=?, locked_until=? WHERE username=?",
+                            (failed, t + LOCK_SECONDS if failed >= LOCK_AFTER else 0, u))
+                core.audit(con, f"web:{u}", "admin.login-failed", None, f"ip={ip}")
+            con.close()
+            ip_limited(ip, count=True)
+            return fail("Wrong password.")
         with core.tx(con):
-            con.execute("DELETE FROM admin_sessions WHERE expires_at<?", (t,))
-            con.execute("INSERT INTO admin_sessions(token_hash,username,csrf,created_at,expires_at) VALUES(?,?,?,?,?)",
-                        (hashlib.sha256(token.encode()).hexdigest(), u, secrets.token_urlsafe(24), t, t + SESSION_TTL))
+            token, age = self.start_session(con, u, r["role"], "password")
             con.execute("UPDATE admins SET failed=0, locked_until=0 WHERE username=?", (u,))
-            core.audit(con, f"web:{u}", "admin.login", None, f"ip={ip}")
         con.close()
-        self.redirect("/", {"Set-Cookie": self.cookie(token, SESSION_TTL)})
+        self.redirect("/", {"Set-Cookie": self.cookie(token, age)})
 
     # ------------------------------------------------------------------ views
     def dashboard(self, sess):
@@ -464,7 +523,16 @@ class App(PublicMixin, BaseHTTPRequestHandler):
             sel = "".join(f'<option value="{e(p["name"])}"{" selected" if p["name"] == u["plan"] else ""}>{e(p["label"])}</option>' for p in popts)
             planform = (f'<form method="post" action="/site/{sid}/user/{q}/plan"><input type="hidden" name="csrf" value="{csrf}">'
                         f'<select name="plan">{sel}</select> <button class="alt">Set</button></form>')
-            rows.append(f"""<tr><td>{un}{' <span class="tag">device</span>' if dev else ''}</td><td>{planform}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
+            who = " ".join(x for x in (u["first_name"], u["middle_name"], u["last_name"]) if x)
+            contact = " · ".join(x for x in (u["phone"], u["email"]) if x)
+            person = f'<br><span class="muted">{e(who)}{" · " if who and contact else ""}{e(contact)}</span>' if (who or contact) else ""
+            edit = "" if dev or u["kind"] != "user" else (
+                f'<details><summary class="muted">edit person</summary><form method="post" action="/site/{sid}/user/{q}/person">'
+                f'<input type="hidden" name="csrf" value="{csrf}"><input name="first" value="{e(u["first_name"])}" placeholder="first name" size="10">'
+                f'<input name="middle" value="{e(u["middle_name"])}" placeholder="middle" size="8"><input name="last" value="{e(u["last_name"])}" placeholder="last name" size="10">'
+                f'<input name="phone" value="{e(u["phone"])}" placeholder="phone" size="12"><input name="email" value="{e(u["email"])}" placeholder="email" size="16">'
+                f'<button class="alt">Save</button></form></details>')
+            rows.append(f"""<tr><td>{un}{' <span class="tag">device</span>' if dev else ''}{person}{edit}</td><td>{planform}</td><td><span class="tag {'off' if u['status'] != 'active' else ''}">{e(u['status'])}</span></td>
 <td>{'yes' if u['online'] else '-'}</td><td>{e(u['last_ok'] or '-')}</td><td>{e(u['note'])}</td><td>
 <form method="post" action="/site/{sid}/user/{q}/{toggle[0]}"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">{toggle[1]}</button></form>
 {reset}
@@ -474,10 +542,16 @@ class App(PublicMixin, BaseHTTPRequestHandler):
         body = f"""{flash}<h1>{e(site['name'])}</h1>{self.tabs(site, "users")}
 <p class="muted">Router {e(site['nas_ip'])} → RADIUS {e(site['radius_alias'])} · one device per account ·
 <a class="btn alt" href="/site/{sid}/users.csv">Download users (CSV)</a> {rsc}</p>
-<div class="card" style="margin-bottom:16px"><form method="post" action="/site/{sid}/user/add">
-<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._@:-]{{1,64}}">
-<input name="note" placeholder="note (optional, no personal data needed)"> <select name="plan">{self.plan_options(site['id'])}</select> <button>Add user</button>
-<span class="muted">A password is generated and shown once.</span></form>
+<div class="card" style="margin-bottom:16px"><form method="post" action="/site/{sid}/user/person"><b>Add person</b><br>
+<input type="hidden" name="csrf" value="{csrf}"><input name="first" placeholder="first name" required size="12"><input name="middle" placeholder="middle (optional)" size="12">
+<input name="last" placeholder="last name" required size="12"><input name="phone" placeholder="phone, e.g. 0712 345 678" size="18"><input name="email" placeholder="email" type="email" size="22">
+<input name="username" placeholder="username (default: first letter + surname)" size="30" pattern="[A-Za-z0-9._-]{{0,64}}">
+<select name="plan">{self.plan_options(site['id'])}</select> <input name="note" placeholder="note (optional)">
+<label class="muted"><input type="checkbox" name="send" value="1" checked> send the login by SMS / email</label> <button>Add person</button>
+<span class="muted">Phone or email is required; either can be used to sign in. A password is generated and shown once.</span></form>
+<form method="post" action="/site/{sid}/user/add" style="margin-top:10px"><b>Add plain account</b> (shared / no person)<br>
+<input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[A-Za-z0-9._-]{{1,64}}">
+<input name="note" placeholder="note (optional)"> <select name="plan">{self.plan_options(site['id'])}</select> <button class="alt">Add account</button></form>
 <form method="post" action="/site/{sid}/user/add" style="margin-top:10px">
 <input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="MAC, e.g. AA:BB:CC:11:22:33" required
  pattern="[0-9A-Fa-f]{{2}}([:-][0-9A-Fa-f]{{2}}){{5}}|[0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}[.][0-9A-Fa-f]{{4}}">
@@ -491,6 +565,27 @@ class App(PublicMixin, BaseHTTPRequestHandler):
         con = self.db()
         actor = f"web:{sess['user']}"
         try:
+            if parts == ["user", "person"]:
+                u, pw = ops.person_add(sid, first=f.get("first", ""), middle=f.get("middle", ""), last=f.get("last", ""),
+                                       phone=f.get("phone", ""), email=f.get("email", ""), username=f.get("username", ""),
+                                       plan=f.get("plan") or core.STANDARD_PLAN, note=f.get("note", "").strip())
+                with core.tx(con):
+                    core.audit(con, actor, "user.add", sid, f"user={u}")
+                note = self.deliver(site, u, pw) if f.get("send") == "1" else ""
+                self.csrf_value = sess["csrf"]
+                return self.site_page(sess, site, self.pw_flash(u, pw, "created", site, note))
+            if len(parts) == 3 and parts[0] == "user" and parts[2] == "send":
+                u = urllib.parse.unquote(parts[1])
+                note = self.deliver(site, u, f.get("pw", "")) if f.get("pw") else " Nothing to send."
+                with core.tx(con):
+                    core.audit(con, actor, "user.send-login", sid, f"user={u}")
+                return self.site_page(sess, site, f'<div class="flash ok">User <b>{e(u)}</b>.{e(note)}</div>')
+            if len(parts) == 3 and parts[0] == "user" and parts[2] == "person":
+                u = urllib.parse.unquote(parts[1])
+                ops.person_update(sid, u, f.get("first", ""), f.get("middle", ""), f.get("last", ""), f.get("phone", ""), f.get("email", ""))
+                with core.tx(con):
+                    core.audit(con, actor, "user.person", sid, f"user={u}")
+                return self.site_page(sess, site, f'<div class="flash ok">Saved details for <b>{e(u)}</b>.</div>')
             if parts == ["user", "add"]:
                 u = core.canonical_username(f.get("username", ""))
                 pw = core.user_add(sid, u, None, f.get("note", "").strip(), f.get("plan") or core.STANDARD_PLAN)
@@ -508,8 +603,9 @@ class App(PublicMixin, BaseHTTPRequestHandler):
                     u, pw = ops.approve(sid, rid, f.get("username", ""), f.get("plan") or core.STANDARD_PLAN, actor)
                     with core.tx(con):
                         core.audit(con, actor, "registration.approve", sid, f"id={rid} user={u} plan={f.get('plan')}")
+                    note = self.deliver(site, u, pw)
                     return self.registrations_page(sess, site, f'<div class="flash ok">Approved: <b>{e(u)}</b>. The guest\'s page now shows '
-                                                   f'the login once. If you hand it over yourself, the password is <span class="pw">{e(pw)}</span></div>')
+                                                   f'the login once.{e(note)} If you hand it over yourself, the password is <span class="pw">{e(pw)}</span></div>')
                 ops.reject(sid, rid, f.get("reason", ""), actor)
                 with core.tx(con):
                     core.audit(con, actor, "registration.reject", sid, f"id={rid}")
@@ -572,15 +668,42 @@ class App(PublicMixin, BaseHTTPRequestHandler):
                     pw = core.user_reset(sid, u)
                     with core.tx(con):
                         core.audit(con, actor, "user.reset", sid, f"user={u}")
-                    return self.site_page(sess, site, self.pw_flash(u, pw, "reset"))
+                    self.csrf_value = sess["csrf"]
+                    return self.site_page(sess, site, self.pw_flash(u, pw, "reset", site))
             return self.page("Not found", "<p>Not found.</p>", sess, 404)
         finally:
             con.close()
 
-    @staticmethod
-    def pw_flash(u, pw, what):
+    def deliver(self, site, username, pw) -> str:
+        """Send the login to the person's phone/email when delivery is configured. Returns a sentence for the flash."""
+        try:
+            con = core.site_db(site["id"])
+            r = con.execute("SELECT phone, email FROM hubs_users WHERE username=?", (username,)).fetchone()
+            con.close()
+            if not r or not (r["phone"] or r["email"]):
+                return ""
+            if not any(notify.configured().values()):
+                return " (SMS / email is not set up, so nothing was sent.)"
+            b = hotspot.branding(site["id"])
+            display = b["title"] or b["tenant_name"] or site["name"]
+            url = f"https://{PUBLIC_HOSTS and sorted(PUBLIC_HOSTS)[0] or 'hubs.insider.co.tz'}/{b['slug'] or 'p/' + site['id']}/password"
+            sent = notify.send_credentials(dict(r), display, username, pw, url)
+            return f" Login sent by {' and '.join(sent)}." if sent else " (No SMS / email channel is set up for this person's contacts.)"
+        except HubsError as ex:
+            return f" Could not send the login: {ex}."
+
+    def pw_flash(self, u, pw, what, site=None, extra=""):
+        send = ""
+        if site is not None and not extra:
+            con = core.site_db(site["id"])
+            r = con.execute("SELECT phone, email FROM hubs_users WHERE username=?", (u,)).fetchone()
+            con.close()
+            if r and (r["phone"] or r["email"]) and any(notify.configured().values()):
+                send = (f'<form method="post" action="/site/{e(site["id"])}/user/{urllib.parse.quote(u, safe="")}/send" style="display:inline">'
+                        f'<input type="hidden" name="csrf" value="{e(self.csrf_value)}"><input type="hidden" name="pw" value="{e(pw)}">'
+                        f'<button class="alt">Send to {e(" / ".join(x for x in (r["phone"], r["email"]) if x))}</button></form>')
         return (f'<div class="flash ok">User <b>{e(u)}</b> {what}. Password (shown once, give it privately): '
-                f'<span class="pw">{e(pw)}</span></div>')
+                f'<span class="pw">{e(pw)}</span>{e(extra)} {send}</div>')
 
     # ------------------------------------------------------------------ add site (platform)
     def new_site_page(self, sess, flash="", v=None):
@@ -588,6 +711,9 @@ class App(PublicMixin, BaseHTTPRequestHandler):
         con = self.db()
         alias = v.get("radius_alias") or core.next_free_alias(con)
         cidr = core.settings(con)["vpn_cidr"]
+        tenant_opts = '<option value="">New tenant</option>' + "".join(
+            f'<option value="{e(t["id"])}"{" selected" if v.get("tenant_id") == t["id"] else ""}>{e(t["display_name"] or t["name"])} (/{e(t["slug"])})</option>'
+            for t in con.execute("SELECT * FROM tenants ORDER BY name"))
         con.close()
         fld = lambda n, label, ph="", val="", req=True, hint="": (
             f'<label style="display:block;margin:10px 0"><b>{label}</b><br><input name="{n}" value="{e(v.get(n, val))}" '
@@ -597,6 +723,10 @@ class App(PublicMixin, BaseHTTPRequestHandler):
 <input type="hidden" name="csrf" value="{e(sess['csrf'])}">
 {fld("name", "Display name", "Client Name")}
 {fld("site_id", "Site id", "client-name", hint="Permanent. 3-32 lowercase letters, digits, dashes.")}
+<label style="display:block;margin:10px 0"><b>Tenant</b><br><select name="tenant_id" style="max-width:420px">{tenant_opts}</select>
+<br><span class="muted">Add this site to an existing tenant, or create a new one with the address below.</span></label>
+{fld("slug", "Portal address for a new tenant", "client-name", req=False, hint="hubs.insider.co.tz/<address>. Leave blank to use the site id. Ignored when you pick an existing tenant.")}
+{fld("tenant_name", "Tenant display name (new tenant)", "", req=False, hint="Defaults to the site's display name.")}
 {fld("nas_ip", "Router VPN address (NAS)", "10.8.0.14", hint=f"The router's WireGuard client address in {e(cidr)} (create it in WireGuard VPN first). Checked against live VPN peers on activation.")}
 {fld("radius_alias", "Hubs RADIUS address for this site", "", alias, hint="Suggested next free address. Must not be a VPN client address.")}
 {fld("hotspot_profile", "Router HotSpot server profile", "hsprof1", "hsprof1", hint="From /ip hotspot profile print")}
@@ -615,7 +745,8 @@ the router script is then available on the site page.</p></form></div>"""
                 try:
                     core.request_site(con, site_id=f.get("site_id", ""), name=f.get("name", ""), nas_ip=f.get("nas_ip", "").strip(),
                                       alias=f.get("radius_alias", "").strip(), hotspot_profile=f.get("hotspot_profile", "").strip(),
-                                      wg_iface=f.get("wg_iface", "").strip(), admin_peers=f.get("admin_peers", ""), actor=actor)
+                                      wg_iface=f.get("wg_iface", "").strip(), admin_peers=f.get("admin_peers", ""), actor=actor,
+                                      tenant_id=f.get("tenant_id", ""), tenant_name=f.get("tenant_name", ""), slug=f.get("slug", ""))
                 except HubsError as ex:
                     return self.new_site_page(sess, f'<div class="flash">{e(ex)}</div>', f)
                 return self.redirect("/")
@@ -688,8 +819,14 @@ is wrong. Generated passwords are shown once.</p>{form}</div>"""
 
     def admins_page(self, sess, flash=""):
         con = self.db()
-        admins = con.execute("SELECT username, role, sites, disabled FROM admins ORDER BY role, username").fetchall()
+        admins = con.execute("SELECT username, role, sites, disabled, tenant FROM admins ORDER BY role, username").fetchall()
+        trows = con.execute("SELECT id, name, display_name FROM tenants ORDER BY name").fetchall()
         con.close()
+        def role_opts(a=None):
+            cur = "platform" if a and a["role"] == "platform" else (f"tenant:{a['tenant']}" if a and a["tenant"] else "site")
+            opts = [("site", "Site admin (chosen sites)")] + [(f"tenant:{t['id']}", f"Tenant admin: {t['display_name'] or t['name']} (all its sites)") for t in trows] + \
+                   [("platform", "Platform admin (everything)")]
+            return "".join(f'<option value="{e(v)}"{" selected" if v == cur else ""}>{e(l)}</option>' for v, l in opts)
         csrf = e(sess["csrf"])
         rows = []
         for a in admins:
@@ -698,8 +835,7 @@ is wrong. Generated passwords are shown once.</p>{form}</div>"""
             toggle = ("enable", "Enable") if a["disabled"] else ("disable", "Disable")
             rows.append(f"""<tr><td><b>{un}</b>{' <span class="tag off">disabled</span>' if a['disabled'] else ''}</td><td>
 <form method="post" action="/admins/{q}/update"><input type="hidden" name="csrf" value="{csrf}">
-<select name="role"><option value="site"{' selected' if a['role'] == 'site' else ''}>Site admin</option>
-<option value="platform"{' selected' if a['role'] == 'platform' else ''}>Platform admin (all sites)</option></select><br>
+<select name="role">{role_opts(a)}</select><br>
 <span class="muted">Sites (site admins only):</span> {self.site_checks('sites', mine)}<br><button class="alt">Save</button></form></td><td>
 <form method="post" action="/admins/{q}/{toggle[0]}"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">{toggle[1]}</button></form>
 <form method="post" action="/admins/{q}/reset"><input type="hidden" name="csrf" value="{csrf}"><button class="alt">Reset password</button></form>
@@ -707,8 +843,8 @@ is wrong. Generated passwords are shown once.</p>{form}</div>"""
         body = f"""{flash}<h1>Admins</h1>
 <div class="card" style="margin-bottom:16px"><h2>Add admin</h2><form method="post" action="/admins/new">
 <input type="hidden" name="csrf" value="{csrf}"><input name="username" placeholder="username" required pattern="[a-z0-9._-]{{3,32}}">
-<select name="role"><option value="site">Site admin</option><option value="platform">Platform admin (all sites)</option></select>
-<p><span class="muted">Sites they manage:</span> {self.site_checks('sites', [])}</p><button>Add admin</button>
+<select name="role">{role_opts()}</select>
+<p><span class="muted">Sites they manage (site admins only):</span> {self.site_checks('sites', [])}</p><button>Add admin</button>
 <p class="muted">Use the same username as in Insider Apps and grant them the Hubs app there: they then sign in once, through
 the portal. A Hubs password is also generated (shown once) as a fallback login.</p></form></div>
 <table><tr><th>Admin</th><th>Role and sites</th><th></th></tr>{''.join(rows)}</table>"""
@@ -886,10 +1022,10 @@ pass from the first login). On the login page the code is typed as both username
         popts = self.plan_options(site["id"])
         rows = []
         for r in ops.registrations(site["id"], "pending"):
-            rows.append(f"""<tr><td><b>{e(r['name'])}</b><br><span class="muted">{e(r['phone'])}</span></td>
+            rows.append(f"""<tr><td><b>{e(r['name'])}</b><br><span class="muted">{e(r['phone'])}{' · ' if r['phone'] and r['email'] else ''}{e(r['email'])}</span></td>
 <td>{e(r['note']) or '-'}<br><span class="muted">{e(r['mac'])}</span></td><td>{fmt_ts(r['created_at'])}</td><td>
 <form method="post" action="/site/{sid}/registrations/{int(r['id'])}/approve" class="row"><input type="hidden" name="csrf" value="{csrf}">
-<input name="username" value="{e(ops.suggest_username(r['phone']))}" size="12"><select name="plan">{popts}</select><button>Approve</button></form>
+<input name="username" placeholder="{e(identity.suggest_username(r['first_name'], r['last_name']))}" size="12" title="leave blank to use the suggestion (a number is added if taken)"><select name="plan">{popts}</select><button>Approve</button></form>
 <form method="post" action="/site/{sid}/registrations/{int(r['id'])}/reject" class="row"><input type="hidden" name="csrf" value="{csrf}">
 <input name="reason" placeholder="reason (optional, shown to guest)" size="22"><button class="alt">Reject</button></form></td></tr>""")
         done = "".join(f"<tr><td>{e(r['name'])}<br><span class='muted'>{e(r['phone'])}</span></td><td>{e(r['status'])}</td>"

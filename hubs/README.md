@@ -296,6 +296,27 @@ Limits are per site and account, not per IP: every guest of a site shares the si
 password is shown to the admin and kept until the guest's page shows it once (cleared after 7 days if never
 collected). `./hubs prune` deletes decided requests (names and phones) after 90 days.
 
+## Tenants, people and sign-in (phase 3)
+
+- **Tenants** own one or more sites. Each has a public portal at `https://hubs.insider.co.tz/<address>` (display name, logo,
+  contact phone and email, links to Register / Change password). The address is chosen on **Add site** (default: the site id),
+  is unique, and cannot be a reserved word (`admin`, `login`, `p`, ...). Tenant admins (role "Tenant admin" on the Admins page)
+  sign in at `/<address>/admin` and see only their tenant's sites. Hubs finds the tenant by Host name first and path second,
+  so custom domains (`tenant_domains` table) can be added without changing pages. `/p/<site>/...` keeps working for routers.
+- **People**: first, optional middle and last name, phone and/or email (one is required), username defaults to first letter +
+  surname (a number is added if taken). A person signs in with username, phone or email: RADIUS maps phone/email through
+  `hubs_aliases` (policy `hubs_alias`); accounting is stored under the username, and the typed name is kept
+  (`radacct.connectinfo_start`) so disconnects use what the router knows. Bulk import/export has the same columns.
+- **Clear errors**: admin login and the Wi-Fi login page say "Username not found", "Wrong password", "disabled", "time used up",
+  "expired" (RADIUS `Reply-Message`). An unknown username cannot also be reported as "both wrong" because the password cannot be
+  checked without an account.
+- **Admin sessions**: Settings page (platform): idle timeout (default 30 min) and maximum session per role, "sign out everyone".
+  Only failed sign-ins count toward the per-IP limit.
+- **Notifications**: SMTP and SMS settings in `var/control/notify.json` (0600). SMS presets: Beem Africa; custom HTTP template for
+  Notify Africa, Airtel Tanzania or any gateway (https, public hosts only, no redirects). Logins can be sent on add, approval
+  and on demand.
+- **NPM** (needed once, to publish tenant addresses): gate only the platform area; see `docs` note in the deploy message.
+
 ## One session per account
 
 **Enforced now (pilot default: refuse the second device):**

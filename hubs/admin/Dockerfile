@@ -2,7 +2,7 @@
 FROM python@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
 WORKDIR /app
 COPY hubsctl/ /app/hubsctl/
-COPY admin/app.py admin/public.py /app/admin/
+COPY admin/app.py admin/public.py admin/platform_pages.py admin/tenant_pages.py /app/admin/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 1000:1000
 EXPOSE 8080

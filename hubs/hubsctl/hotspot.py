@@ -10,6 +10,7 @@ import base64
 import html
 import re
 
+from . import core
 from .core import HubsError, site_db
 
 BRAND_DEFAULTS = {
@@ -35,6 +36,18 @@ def branding(site_id: str) -> dict:
     b = dict(BRAND_DEFAULTS)
     b.update({r[0]: r[1] for r in con.execute("SELECT key, value FROM hubs_branding")})
     con.close()
+    b.update({"contact_phone": "", "contact_email": "", "tenant_name": "", "slug": ""})
+    try:  # the tenant supplies contacts and a fallback logo
+        c = core.control()
+        t = c.execute("SELECT t.* FROM sites s JOIN tenants t ON t.id=s.tenant_id WHERE s.id=?", (site_id,)).fetchone()
+        c.close()
+    except HubsError:
+        t = None
+    if t:
+        b.update(contact_phone=t["contact_phone"], contact_email=t["contact_email"], slug=t["slug"],
+                 tenant_name=t["display_name"] or t["name"])
+        if not b["logo_b64"] and t["logo_b64"]:
+            b["logo_mime"], b["logo_b64"] = t["logo_mime"], t["logo_b64"]
     return b
 
 
@@ -134,6 +147,11 @@ background:{b['accent']};color:#fff;font-size:16px;font-weight:600;cursor:pointe
 td+td{{text-align:right;font-weight:600}}"""
 
 
+def _contact_html(b: dict) -> str:
+    bits = [html.escape(x) for x in (b.get("contact_phone"), b.get("contact_email")) if x]
+    return f'<p style="font-size:13px;margin-top:16px">Need help? {" · ".join(bits)}</p>' if bits else ""
+
+
 def _shell(b: dict, site_name: str, body: str, head_extra: str = "") -> str:
     title = html.escape(b["title"] or site_name)
     lf = logo_file(b)
@@ -143,7 +161,7 @@ def _shell(b: dict, site_name: str, body: str, head_extra: str = "") -> str:
 <meta http-equiv="pragma" content="no-cache"><meta http-equiv="expires" content="-1">
 <title>{title}</title><style>{_css(b)}</style>{head_extra}</head>
 <body><div class="box">{logo}<h1>{title}</h1>{body}
-<div class="foot">{html.escape(b['footer'])}</div></div></body></html>
+{_contact_html(b)}<div class="foot">{html.escape(b['footer'])}</div></div></body></html>
 """
 
 

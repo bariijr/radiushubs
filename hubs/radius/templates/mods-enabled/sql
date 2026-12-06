@@ -6,6 +6,8 @@ sql {
 		busy_timeout = 5000
 	}
 	radius_db = "radius"
+	# "+" is allowed so "+255..." phone numbers can be looked up (the default set would escape it to =2B).
+	safe_characters = "@abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_: /+"
 	acct_table1 = "radacct"
 	acct_table2 = "radacct"
 	postauth_table = "radpostauth"

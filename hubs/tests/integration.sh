@@ -123,6 +123,45 @@ check "rogue peer -> container IP directly: no answer" test "$(rad rogue 172.31.
 check "site 1 router -> site 2 alias: no answer"  test "$(rad nas1 10.98.0.102:1812 site-2 auth "$(pap pilot1 "$P2")")" = TIMEOUT
 check "wrong shared secret: dropped"  test "$(rad nas1 10.98.0.101:1812 site-2 auth "$(pap pilot1 "$P1")")" = TIMEOUT
 
+echo "== people: sign in by username, phone or email; plain-language reject reasons"
+rmsg() { printf '%s\n' "$1" | docker exec -u 1000 -i hubstest_nas1 radclient -x -r 1 -t 4 -S "/secrets/am-electrical/secret" 10.98.0.101:1812 auth 2>&1; }
+PPW=Phiri-pass-1
+PUSER=$(HUBS_VAR="$HUBS_VAR" python3 -c "
+import sys; sys.path.insert(0, '$HUBS')
+from hubsctl import ops
+print(ops.person_add('am-electrical', first='Peter', last='Phiri', phone='0712 888 001', email='Peter.Phiri@Example.com', password='$PPW')[0])")
+check "person username defaults to first letter + surname" test "$PUSER" = pphiri
+check "sign in with username"                  test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap pphiri $PPW)")" = ACCEPT
+check "sign in with local phone number"        test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap 0712888001 $PPW)")" = ACCEPT
+check "sign in with international phone"       test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap 255712888001 $PPW)")" = ACCEPT
+check "sign in with +255 phone"                test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap +255712888001 $PPW)")" = ACCEPT
+check "sign in with email (any letter case)"   test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap peter.phiri@EXAMPLE.com $PPW)")" = ACCEPT
+check "sign in with email via HTTP-CHAP"       test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(chap peter.phiri@example.com $PPW)")" = ACCEPT
+check "wrong password by phone rejected"       test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap 0712888001 nope-nope)")" = REJECT
+check "reject: unknown user says username not found" test -n "$(rmsg "$(pap nobody-here $PPW)" | grep 'Username not found')" 
+check "reject: unknown phone says username not found" test -n "$(rmsg "$(pap 0799999999 $PPW)" | grep 'Username not found')"
+check "reject: wrong password says wrong password" test -n "$(rmsg "$(pap pphiri nope-nope)" | grep 'Wrong password')"
+"$HUBS/hubs" user disable am-electrical pphiri >/dev/null 2>&1
+check "reject: disabled account says so" test -n "$(rmsg "$(pap pphiri $PPW)" | grep 'account is disabled')"
+check "reject: disabled account by phone says so" test -n "$(rmsg "$(pap 0712888001 $PPW)" | grep 'account is disabled')"
+"$HUBS/hubs" user enable am-electrical pphiri >/dev/null 2>&1
+# accounting under the typed phone number is stored under the account username; the typed name is kept for disconnects
+PSID=ph$(date +%s)
+phacct(){ echo "Acct-Status-Type = $1, User-Name = \"0712888001\", Acct-Session-Id = \"$PSID\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"02:00:00:00:00:44\", Framed-IP-Address = 192.168.88.77, $MA"; }
+check "accounting Start under a typed phone number" test "$(rad nas1 10.98.0.101:1813 am-electrical acct "$(phacct Start)")" = ACCT_OK
+check "session stored under the account username, typed phone kept" test "$(python3 -c "import sqlite3,sys;r=sqlite3.connect(sys.argv[1]).execute('SELECT username, connectinfo_start FROM radacct WHERE acctsessionid=?',(sys.argv[2],)).fetchone();print(r[0]+'/'+r[1] if r else '')" "$HUBS_VAR/sites/am-electrical/db/radius.db" "$PSID")" = "pphiri/0712888001"
+check "online list shows the person under the username" bash -c "'$HUBS/hubs' online am-electrical | grep -q 'pphiri.*192.168.88.77'"
+check "second device refused while the phone session is open (one device per account)" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap peter.phiri@example.com $PPW)")" = REJECT
+docker exec hubstest_nas1 rm -f /tmp/coa
+docker exec -d hubstest_nas1 perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalPort=>3799,Proto=>"udp") or die; $s->recv($b,4096); open F,">/tmp/coa"; print F $b; close F'
+"$HUBS/hubs" user disable am-electrical pphiri >/dev/null 2>&1
+sleep 1
+check "disconnect sends the name the router knows (the typed phone number)" bash -c "docker exec hubstest_nas1 cat /tmp/coa 2>/dev/null | grep -aq 0712888001"
+"$HUBS/hubs" user enable am-electrical pphiri >/dev/null 2>&1
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE radacct SET acctstoptime=acctstarttime WHERE acctsessionid=?\",(sys.argv[2],)); c.commit()" "$HUBS_VAR/sites/am-electrical/db/radius.db" "$PSID"
+"$HUBS/hubs" user delete am-electrical pphiri >/dev/null 2>&1
+check "deleting a person removes the phone sign-in" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap 0712888001 $PPW)")" = REJECT
+
 echo "== accounting + one session per account"
 SID=t$(date +%s)
 acct(){ echo "Acct-Status-Type = $1, User-Name = \"pilot1\", Acct-Session-Id = \"$SID\", NAS-Port-Id = \"bridge\", Calling-Station-Id = \"AA:BB:CC:00:00:01\", Framed-IP-Address = 192.168.88.50, Acct-Session-Time = $2, Acct-Input-Octets = $3, Acct-Output-Octets = $4, $MA"; }
@@ -201,14 +240,14 @@ check "sessions CSV has guest1 with its MAC" grep -q 'guest1,user,guest-30m,02:0
 
 echo "== export, edit and re-import (update existing users)"
 "$HUBS/hubs" export am-electrical "$T/export.csv" >/dev/null
-check "export lists users with plan, without passwords" grep -qx 'guest1,,guest-30m,active,' "$T/export.csv"
+check "export lists users with plan, without passwords" grep -qx 'guest1,,guest-30m,active,,,,,,' "$T/export.csv"
 check "export leaves vouchers out" bash -c "! grep -q '^$V1,' '$T/export.csv'"
-sed 's/^guest1,,guest-30m,active,$/guest1,,standard,disabled,moved/' "$T/export.csv" > "$T/reimport.csv"
+sed 's/^guest1,,guest-30m,active,,,,,,$/guest1,,standard,disabled,,,,,,moved/' "$T/export.csv" > "$T/reimport.csv"
 check "re-import of the edited export applies" "$HUBS/hubs" import am-electrical "$T/reimport.csv"
 check "re-import disabled guest1" test "$(rad nas1 10.98.0.101:1812 am-electrical auth "$(pap guest1 Guest-pass-1)")" = REJECT
 check "re-import kept other passwords (pilot2 unchanged)" bash -c "'$HUBS/hubs' user list am-electrical | grep -q '^pilot2 *active'"
 "$HUBS/hubs" export am-electrical "$T/export2.csv" >/dev/null
-check "re-import moved guest1 to standard with the new note" grep -qx 'guest1,,standard,disabled,moved' "$T/export2.csv"
+check "re-import moved guest1 to standard with the new note" grep -qx 'guest1,,standard,disabled,,,,,,moved' "$T/export2.csv"
 
 echo "== secrets stay out of logs"
 LOGS=$(docker logs hubstest_radius_am_electrical 2>&1; docker logs hubstest_radius_site_2 2>&1)
@@ -228,8 +267,8 @@ PAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
 SAPW=$(head -c 30 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 20)
 python3 - "$HUBS_VAR" <<'PY'
 import sqlite3,sys; c=sqlite3.connect(sys.argv[1]+"/control/hubs.db")
-c.execute("DELETE FROM admins WHERE username IN ('hubsplat','s2admin','s3admin','bminja')"); c.execute("DELETE FROM site_requests")
-c.execute("DELETE FROM sites WHERE id='site-3'"); c.commit()
+c.execute("DELETE FROM admins WHERE username IN ('hubsplat','s2admin','s3admin','bminja','idleadm','t3admin')"); c.execute("DELETE FROM site_requests")
+c.execute("DELETE FROM sites WHERE id='site-3'"); c.execute("DELETE FROM tenants WHERE id IN ('site-3','wifi3')"); c.commit()
 PY
 rm -rf "$HUBS_VAR/sites/site-3"; docker rm -f hubstest_radius_site_3 >/dev/null 2>&1
 for u in bulk1 bulk2 bulk3; do "$HUBS/hubs" user delete site-2 $u >/dev/null 2>&1; done
@@ -238,6 +277,8 @@ echo "$SAPW" | "$HUBS/hubs" admin add s2admin --role site --sites site-2 --passw
 "$HUBS/hubs" user delete site-2 webuser >/dev/null 2>&1
 "$HUBS/hubs" user delete site-2 npmuser >/dev/null 2>&1
 "$HUBS/hubs" user delete site-2 guestreg1 >/dev/null 2>&1
+"$HUBS/hubs" user delete site-2 eonly >/dev/null 2>&1
+"$HUBS/hubs" user delete am-electrical pphiri >/dev/null 2>&1
 python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM hubs_registrations'); c.commit()" "$HUBS_VAR/sites/site-2/db/radius.db" 2>/dev/null || true
 "$HUBS/hubs" user delete site-2 02:AA:BB:CC:DD:02 >/dev/null 2>&1
 # Tests use their own image tag, rebuilt from the working tree each run; the live hubs-admin:1 is never touched.
@@ -250,7 +291,8 @@ for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.reque
 : > "$TD/webpw"; chmod 600 "$TD/webpw"
 docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:test \
   /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC"
-WR=$?; [ $WR = 0 ] && ok "web suite" || bad "web suite"
+WR=$?; [ $WR = 0 ] && ok "web suite" || { bad "web suite"; docker logs --tail 40 hubstest_admin 2>&1 | grep -i 'internal error\|Traceback\|Error' | head -10; }
+python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE admin_sessions SET last_seen=last_seen-7200 WHERE username='idleadm'\"); c.commit()" "$HUBS_VAR/control/hubs.db"
 WPW=$(cat "$TD/webpw")
 read -r REGU REGOLD REGNEW < "$TD/webpw.reg" 2>/dev/null; rm -f "$TD/webpw.reg"
 check "self-registered guest logs in with the changed password" test "$(rad nas2 10.98.0.102:1812 site-2 auth "$(pap "$REGU" "$REGNEW")")" = ACCEPT
@@ -263,7 +305,7 @@ for i in $(seq 20); do docker exec hubstest_admin python -c "import urllib.reque
 docker run --rm --network hubstest-admin -u 1000 -v "$HUBS/tests:/t:ro" -v "$TD:/o" --entrypoint python hubs-admin:test \
   /t/web_test.py http://hubstest_admin:8080 hubsplat "$PAPW" s2admin "$SAPW" /o/webpw "$PSEC" 2
 [ $? = 0 ] && ok "web suite phase 2" || bad "web suite phase 2"
-W3=$(cat "$TD/webpw"); rm -f "$TD/webpw" "$TD/webpw.s3"
+W3=$(cat "$TD/webpw"); rm -f "$TD/webpw" "$TD/webpw.s3" "$TD/webpw.idle"
 sleep 2
 check "user bulk-imported on web into new site logs in via RADIUS" test "$(rad nas3 10.98.0.103:1812 site-3 auth "$(pap wifi1 "$W3")")" = ACCEPT
 check "new site isolated: site-1 router cannot use site-3" test "$(rad nas1 10.98.0.103:1812 site-3 auth "$(pap wifi1 "$W3")")" = TIMEOUT

@@ -324,7 +324,7 @@ def cmd_site(a):
         cfg = core.settings(con)
         peers = None if a.skip_peer_check else wg_peers(cfg)
         with core.config_lock():
-            core.site_add(con, site_id=a.site, name=a.name or a.site, nas_ip=a.nas_ip, alias=a.alias, tenant=a.tenant,
+            core.site_add(con, site_id=a.site, name=a.name or a.site, nas_ip=a.nas_ip, alias=a.alias, tenant=a.tenant, slug=a.slug, tenant_name=a.tenant_name,
                           peers=peers, actor=ACTOR, hotspot_profile=a.hotspot_profile, admin_peers=a.admin_peers or "")
             render_all(con)
         out(f"site {a.site} added. Start it: ./hubs up radius-{a.site} && ./hubs vpn-link apply")
@@ -622,7 +622,8 @@ def cmd_reconcile(a):
             with core.config_lock():
                 core.site_add(con, site_id=sid, name=r["name"], nas_ip=r["nas_ip"], alias=r["radius_alias"],
                               peers=peers, actor=f"reconcile (requested by {r['requested_by']})",
-                              hotspot_profile=r["hotspot_profile"], wg_iface=r["wg_iface"], admin_peers=r["admin_peers"])
+                              hotspot_profile=r["hotspot_profile"], wg_iface=r["wg_iface"], admin_peers=r["admin_peers"],
+                              tenant=r["tenant_id"] or None, tenant_name=r["tenant_name"] or None, slug=r["tenant_slug"] or None)
             with core.tx(con):
                 con.execute("UPDATE site_requests SET status='done', error='', updated_at=? WHERE id=?", (core.now(), r["id"]))
             added.append(sid)
@@ -671,7 +672,7 @@ def send_kicks(con, cfg) -> None:
             continue
         ctr = f"{cfg['project']}_radius_{sid.replace('-', '_')}"
         for k in kicks:
-            attrs = [f'User-Name = "{k["username"]}"']
+            attrs = [f'User-Name = "{k["typed"] or k["username"]}"']
             if k["acctsessionid"]:
                 attrs.append(f'Acct-Session-Id = "{k["acctsessionid"]}"')
             if k["framedip"]:
@@ -807,7 +808,7 @@ def main(argv=None):
     p = sp.add_parser("site", help="site list|add|set|rotate-secret")
     p.add_argument("action", choices=["list", "add", "set", "rotate-secret"])
     p.add_argument("site", nargs="?")
-    p.add_argument("--name"); p.add_argument("--nas-ip"); p.add_argument("--alias"); p.add_argument("--tenant")
+    p.add_argument("--name"); p.add_argument("--nas-ip"); p.add_argument("--alias"); p.add_argument("--tenant"); p.add_argument("--slug"); p.add_argument("--tenant-name")
     p.add_argument("--hotspot-profile", default=None); p.add_argument("--admin-peers")
     p.add_argument("--skip-peer-check", action="store_true")
     p.set_defaults(fn=cmd_site)

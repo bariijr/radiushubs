@@ -32,7 +32,7 @@ VAR = Path(os.environ.get("HUBS_VAR", HUBS_DIR / "var"))
 TEMPLATES = HUBS_DIR / "radius" / "templates"
 
 SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$")
-USERNAME_RE = re.compile(r"^[A-Za-z0-9._@:-]{1,64}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._@:+-]{1,64}$")
 # Staff devices sign in by MAC (HotSpot login-by=mac, mac-as-username-and-password):
 # the router sends User-Name = User-Password = "AA:BB:CC:DD:EE:FF" and
 # Calling-Station-Id = the same MAC. Hubs stores device accounts in exactly that form.
@@ -59,6 +59,9 @@ DEFAULT_SETTINGS = {
     "interim_interval": "300",
     "uid": str(os.getuid()),
     "peer_check": "1",              # 0 only for tests / VPN on another host
+    # Admin website sessions (Settings page). "tenant" covers every non-platform admin.
+    "admin_idle_minutes_platform": "30", "admin_idle_minutes_tenant": "30",
+    "admin_max_hours_platform": "12", "admin_max_hours_tenant": "12",
 }
 
 
@@ -145,6 +148,7 @@ CONTROL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tenants (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tenant_domains (domain TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id));
 CREATE TABLE IF NOT EXISTS sites (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
   name TEXT NOT NULL, nas_ip TEXT NOT NULL UNIQUE, radius_alias TEXT NOT NULL UNIQUE,
@@ -172,6 +176,28 @@ CREATE TABLE IF NOT EXISTS site_requests (
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','done','failed','cancelled')),
   error TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 """
+
+
+_CONTROL_COLUMNS = {
+    "admin_sessions": [("last_seen", "INTEGER NOT NULL DEFAULT 0")],
+    "tenants": [("slug", "TEXT NOT NULL DEFAULT ''"), ("display_name", "TEXT NOT NULL DEFAULT ''"),
+                ("contact_phone", "TEXT NOT NULL DEFAULT ''"), ("contact_email", "TEXT NOT NULL DEFAULT ''"),
+                ("logo_mime", "TEXT NOT NULL DEFAULT ''"), ("logo_b64", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "INTEGER NOT NULL DEFAULT 0")],
+    "admins": [("tenant", "TEXT NOT NULL DEFAULT ''")],
+    "site_requests": [("tenant_id", "TEXT NOT NULL DEFAULT ''"), ("tenant_slug", "TEXT NOT NULL DEFAULT ''"),
+                      ("tenant_name", "TEXT NOT NULL DEFAULT ''")],
+}
+
+
+def _migrate_control(con) -> None:
+    for table, cols in _CONTROL_COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    con.execute("UPDATE tenants SET slug=id WHERE slug=''")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS tenant_slug ON tenants(slug)")
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -202,6 +228,7 @@ def control(create: bool = False) -> sqlite3.Connection:
         if create:
             con.execute("PRAGMA journal_mode=WAL")
         con.executescript(CONTROL_SCHEMA)
+        _migrate_control(con)
         _MIGRATED = True
     if create:
         for k, v in DEFAULT_SETTINGS.items():
@@ -224,6 +251,17 @@ def settings(con) -> dict:
     s = dict(DEFAULT_SETTINGS)
     s.update({r["key"]: r["value"] for r in con.execute("SELECT key,value FROM settings")})
     return s
+
+
+def session_limits(con, role: str) -> tuple[int, int]:
+    """(idle minutes, max hours) for an admin role, clamped to sane bounds."""
+    cfg, k = settings(con), ("platform" if role == "platform" else "tenant")
+    def num(key, lo, hi, dflt):
+        try:
+            return min(hi, max(lo, int(cfg[key])))
+        except (KeyError, ValueError):
+            return dflt
+    return num(f"admin_idle_minutes_{k}", 5, 1440, 30), num(f"admin_max_hours_{k}", 1, 72, 12)
 
 
 def audit(con, actor: str, action: str, site: str | None = None, detail: str = "") -> None:
@@ -293,6 +331,8 @@ CREATE TABLE IF NOT EXISTS hubs_kicks (id INTEGER PRIMARY KEY AUTOINCREMENT, use
   acctsessionid TEXT NOT NULL DEFAULT '', framedip TEXT NOT NULL DEFAULT '', requested_by TEXT NOT NULL,
   created_at INTEGER NOT NULL, done_at INTEGER, result TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS acct_start ON radacct(acctstarttime);
+CREATE TABLE IF NOT EXISTS hubs_aliases (identifier TEXT PRIMARY KEY, username TEXT NOT NULL, kind TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS alias_user ON hubs_aliases(username);
 CREATE TABLE IF NOT EXISTS hubs_branding (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hubs_registrations (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL, phone TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', mac TEXT NOT NULL DEFAULT '',
@@ -305,7 +345,15 @@ CREATE INDEX IF NOT EXISTS reg_status ON hubs_registrations(status);
 # Columns added after the first release (ALTER TABLE on existing site databases).
 _SITE_COLUMNS = {"hubs_users": [("kind", "TEXT NOT NULL DEFAULT 'user'"),
                                 ("plan", "TEXT NOT NULL DEFAULT 'standard'"),
-                                ("batch", "TEXT NOT NULL DEFAULT ''")]}
+                                ("batch", "TEXT NOT NULL DEFAULT ''"),
+                                ("first_name", "TEXT NOT NULL DEFAULT ''"),
+                                ("middle_name", "TEXT NOT NULL DEFAULT ''"),
+                                ("last_name", "TEXT NOT NULL DEFAULT ''"),
+                                ("phone", "TEXT NOT NULL DEFAULT ''"),
+                                ("email", "TEXT NOT NULL DEFAULT ''")]}
+_SITE_COLUMNS["hubs_registrations"] = [("first_name", "TEXT NOT NULL DEFAULT ''"), ("middle_name", "TEXT NOT NULL DEFAULT ''"),
+                                       ("last_name", "TEXT NOT NULL DEFAULT ''"), ("email", "TEXT NOT NULL DEFAULT ''")]
+_SITE_COLUMNS["hubs_kicks"] = [("typed", "TEXT NOT NULL DEFAULT ''")]
 _SITE_MIGRATED: set[str] = set()
 STANDARD_PLAN = "standard"
 PLAN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,23}$")
@@ -508,7 +556,7 @@ def user_delete(site_id: str, username: str) -> None:
     with tx(con):
         if not con.execute("SELECT 1 FROM hubs_users WHERE username=?", (username,)).fetchone():
             raise HubsError(f"no user '{username}' at site '{site_id}'")
-        for t in ("radcheck", "radreply", "radusergroup", "hubs_users"):
+        for t in ("radcheck", "radreply", "radusergroup", "hubs_aliases", "hubs_users"):
             con.execute(f"DELETE FROM {t} WHERE username=?", (username,))
     con.close()
 
@@ -521,6 +569,7 @@ def user_list(site_id: str, kinds: tuple[str, ...] | None = None) -> list[dict]:
         where, args = f"WHERE u.kind IN ({','.join('?' * len(kinds))})", tuple(kinds)
     rows = con.execute(f"""
       SELECT u.username, u.note, u.status, u.created_at, u.kind, u.plan, u.batch,
+        u.first_name, u.middle_name, u.last_name, u.phone, u.email,
         (SELECT MAX(authdate) FROM radpostauth p WHERE p.username=u.username AND p.reply='Access-Accept') AS last_ok,
         (SELECT COUNT(*) FROM radacct a WHERE a.username=u.username AND a.acctstoptime IS NULL) AS online,
         (SELECT MIN(acctstarttime) FROM radacct a WHERE a.username=u.username) AS first_use
@@ -529,7 +578,8 @@ def user_list(site_id: str, kinds: tuple[str, ...] | None = None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-IMPORT_COLUMNS = ["username", "password", "plan", "status", "note"]
+IMPORT_COLUMNS = ["username", "password", "plan", "status", "first_name", "middle_name", "last_name", "phone", "email", "note"]
+PERSON_FIELDS = ("first_name", "middle_name", "last_name", "phone", "email")
 
 
 def export_users_csv(site_id: str) -> str:
@@ -540,7 +590,11 @@ def export_users_csv(site_id: str) -> str:
     w.writerow(IMPORT_COLUMNS)
     for u in user_list(site_id, ("user", "device")):
         note = u["note"]
-        w.writerow([u["username"], "", u["plan"], u["status"], ("'" + note) if note[:1] in "=+-@" and note else note])
+        def safe(v):
+            v = v or ""
+            return ("'" + v) if v and v[0] in "=+-@" else v
+        w.writerow([u["username"], "", u["plan"], u["status"], safe(u["first_name"]), safe(u["middle_name"]), safe(u["last_name"]),
+                    safe(u["phone"]), safe(u["email"]), safe(note)])
     return out.getvalue()
 
 
@@ -550,24 +604,46 @@ def parse_import_csv(site_id: str, text: str) -> list[dict]:
     note; password only when filled in). Raises HubsError listing all bad rows."""
     rdr = csv.DictReader(io.StringIO(text))
     heads = [f.strip().lower() for f in (rdr.fieldnames or [])]
-    if "username" not in heads and "mac" not in heads:
-        raise HubsError("CSV needs a header row with at least: username[,password,plan,status,note]  (or for devices: mac[,note])")
+    if "username" not in heads and "mac" not in heads and "first_name" not in heads:
+        raise HubsError("CSV needs a header row with at least: username[,password,plan,status,first_name,middle_name,last_name,phone,email,note]  (or for devices: mac[,note])")
+    from . import identity
     con = site_db(site_id)
     existing = {r[0]: r[1] for r in con.execute("SELECT username, kind FROM hubs_users")}
     plans = {r[0] for r in con.execute("SELECT name FROM hubs_plans")}
+    alias_owner = {r[0]: r[1] for r in con.execute("SELECT identifier, username FROM hubs_aliases")}
     con.close()
-    rows, errors, seen = [], [], set()
+    rows, errors, seen, seen_alias = [], [], set(), {}
     for i, raw in enumerate(rdr, start=2):
         r = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items() if k}
         if not any(r.values()):
             continue
         u = canonical_username(r.get("username") or r.get("mac", ""))
+        person = {k: r.get(k, "") for k in PERSON_FIELDS}
+        if not u and person["first_name"] and person["last_name"]:
+            u = identity.suggest_username(person["first_name"], person["last_name"], lambda x: x in existing or x in seen)
         pw, note = r.get("password", ""), r.get("note") or r.get("name", "")
         plan, status = (r.get("plan") or "").lower(), (r.get("status") or "").lower()
         try:
             if r.get("mac") and not r.get("username") and not is_device(u):
                 raise HubsError(f"not a MAC address: {r.get('mac')!r}")
             validate_username(u)
+            if any(person.values()):
+                if is_device(u):
+                    raise HubsError("devices have no personal details")
+                if r.get("username"):
+                    identity.username_ok_for_people(u)
+                person["first_name"] = identity.clean_name(person["first_name"], "first_name")
+                person["middle_name"] = identity.clean_name(person["middle_name"], "middle_name")
+                person["last_name"] = identity.clean_name(person["last_name"], "last_name")
+                person["phone"] = identity.normalize_phone(person["phone"]) if person["phone"] else ""
+                person["email"] = identity.normalize_email(person["email"]) if person["email"] else ""
+                if existing.get(u) is None and not (person["phone"] or person["email"]):
+                    raise HubsError("a new person needs a phone or an email")
+                for ident in ([person["phone"]] if person["phone"] else []) + ([person["email"]] if person["email"] else []):
+                    owner = alias_owner.get(ident) or seen_alias.get(ident)
+                    if owner and owner != u:
+                        raise HubsError(f"{ident} already belongs to another account")
+                    seen_alias[ident] = u
             if existing.get(u) == "voucher":
                 raise HubsError(f"{u!r} is a voucher code; manage it on the Vouchers page")
             if is_device(u):
@@ -585,7 +661,7 @@ def parse_import_csv(site_id: str, text: str) -> list[dict]:
             errors.append(f"line {i}: duplicate username {u!r} in file")
         seen.add(u)
         rows.append({"username": u, "password": pw, "note": note[:200], "plan": plan, "status": status,
-                     "action": "update" if u in existing else "add"})
+                     "action": "update" if u in existing else "add", **person})
     if errors:
         raise HubsError("import rejected, nothing written:\n  " + "\n  ".join(errors[:50]))
     if not rows:
@@ -610,6 +686,9 @@ def import_users(site_id: str, rows: list[dict]) -> list[tuple[str, str]]:
                     if not r["password"]:
                         generated.append((u, pw))
                 _insert_user(con, u, pw, r["note"], plan, "device" if is_device(u) else "user")
+                if any(r.get(k) for k in PERSON_FIELDS):
+                    from . import identity
+                    identity.set_identity(con, u, r["first_name"], r["middle_name"], r["last_name"], r["phone"], r["email"])
                 if r.get("status") == "disabled":
                     con.execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(?,?,?,?)",
                                 (u, "Auth-Type", ":=", "Reject"))
@@ -617,6 +696,10 @@ def import_users(site_id: str, rows: list[dict]) -> list[tuple[str, str]]:
                 continue
             # update existing
             con.execute("UPDATE hubs_users SET note=?, updated_at=? WHERE username=?", (r["note"], t, u))
+            if any(r.get(k) for k in PERSON_FIELDS):
+                from . import identity
+                cur = con.execute("SELECT first_name, middle_name, last_name, phone, email FROM hubs_users WHERE username=?", (u,)).fetchone()
+                identity.set_identity(con, u, *(r.get(k) or cur[i] for i, k in enumerate(PERSON_FIELDS)))
             if plan:
                 con.execute("UPDATE hubs_users SET plan=? WHERE username=?", (plan, u))
                 con.execute("DELETE FROM radusergroup WHERE username=?", (u,))
@@ -715,7 +798,7 @@ def next_container_ip(con, cfg: dict) -> str:
     raise HubsError("hubs network subnet is full")
 
 
-def site_add(con, *, site_id, name, nas_ip, alias, tenant=None, peers=None, actor="cli",
+def site_add(con, *, site_id, name, nas_ip, alias, tenant=None, tenant_name=None, slug=None, peers=None, actor="cli",
              hotspot_profile="hsprof1", user_profile="hubs-1dev", wg_iface="wireguard1", admin_peers="") -> None:
     cfg = settings(con)
     if con.execute("SELECT 1 FROM sites WHERE id=?", (site_id,)).fetchone():
@@ -729,7 +812,8 @@ def site_add(con, *, site_id, name, nas_ip, alias, tenant=None, peers=None, acto
     tenant = tenant or site_id
     with tx(con):
         t = now()
-        con.execute("INSERT OR IGNORE INTO tenants(id,name,created_at) VALUES(?,?,?)", (tenant, name, t))
+        from . import tenants as _tn
+        _tn.ensure_tenant(con, tenant, tenant_name or name, slug)
         con.execute("""INSERT INTO sites(id,tenant_id,name,nas_ip,radius_alias,container_ip,hotspot_profile,
                        user_profile,wg_iface,admin_peers,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (site_id, tenant, name, nas_ip, alias, next_container_ip(con, cfg), hotspot_profile,
@@ -929,7 +1013,7 @@ def next_free_alias(con) -> str:
 
 
 def request_site(con, *, site_id, name, nas_ip, alias, hotspot_profile="hsprof1", wg_iface="wireguard1",
-                 admin_peers="", actor="web") -> int:
+                 admin_peers="", actor="web", tenant_id="", tenant_name="", slug="") -> int:
     """Queue a new site. The server-side `./hubs reconcile` activates it (peer check, secret,
     config validation, container, VPN rule). The web app never gets those privileges."""
     cfg = settings(con)
@@ -951,11 +1035,26 @@ def request_site(con, *, site_id, name, nas_ip, alias, hotspot_profile="hsprof1"
             ipaddress.ip_address(p)
         except ValueError:
             raise HubsError(f"admin peer {p!r} is not an IP address")
+    from . import tenants as _tn
+    tenant_id = (tenant_id or "").strip()
+    if tenant_id:
+        t_row = con.execute("SELECT id FROM tenants WHERE id=?", (tenant_id,)).fetchone()
+        if not t_row:
+            raise HubsError("choose an existing tenant or leave it blank to create a new one")
+        slug, tenant_name = "", ""
+    else:
+        slug = _tn.validate_slug(con, slug or site_id)
+        tenant_name = (tenant_name or name).strip()[:80]
+        if con.execute("SELECT 1 FROM tenants WHERE id=?", (slug,)).fetchone():
+            raise HubsError(f"a tenant called '{slug}' exists: pick it in the Tenant list, or use another portal address")
+        tenant_id = slug
     with tx(con):
         t = now()
         cur = con.execute("""INSERT INTO site_requests(site_id,name,nas_ip,radius_alias,hotspot_profile,wg_iface,
-                             admin_peers,status,requested_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                          (site_id, name, nas_ip, alias, hotspot_profile, wg_iface, ",".join(peers), "pending", actor, t, t))
+                             admin_peers,status,requested_by,created_at,updated_at,tenant_id,tenant_slug,tenant_name)
+                             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          (site_id, name, nas_ip, alias, hotspot_profile, wg_iface, ",".join(peers), "pending", actor, t, t,
+                           tenant_id, slug, tenant_name))
         audit(con, actor, "site.request", site_id, f"nas={nas_ip} alias={alias}")
     return cur.lastrowid
 
@@ -993,22 +1092,33 @@ def _platform_left(con, without: str) -> int:
                        (without,)).fetchone()[0]
 
 
+def _split_role(con, role: str) -> tuple[str, str]:
+    """'platform' | 'site' | 'tenant:<id>' -> (stored role, tenant id)."""
+    if role.startswith("tenant:"):
+        tid = role.split(":", 1)[1]
+        if not con.execute("SELECT 1 FROM tenants WHERE id=?", (tid,)).fetchone():
+            raise HubsError("no such tenant")
+        return "site", tid
+    if role not in ("platform", "site"):
+        raise HubsError("role must be platform, site or tenant:<id>")
+    return role, ""
+
+
 def admin_create(con, username: str, role: str, sites, actor: str, password: str | None = None) -> str:
     username = (username or "").strip().lower()
     if not ADMIN_RE.match(username):
         raise HubsError("admin username: 3-32 of a-z 0-9 . _ - (use the same name as in Insider Apps for single sign-on)")
-    if role not in ("platform", "site"):
-        raise HubsError("role must be platform or site")
+    role, tenant = _split_role(con, role)
     pw = password or "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
     if len(pw) < 12:
         raise HubsError("admin password must be at least 12 characters")
     with tx(con):
-        sites_s = _norm_sites(con, role, sites)
+        sites_s = "" if tenant else _norm_sites(con, role, sites)
         if con.execute("SELECT 1 FROM admins WHERE username=?", (username,)).fetchone():
             raise HubsError(f"admin '{username}' already exists")
-        con.execute("INSERT INTO admins(username,pw_hash,role,sites,created_at) VALUES(?,?,?,?,?)",
-                    (username, hash_admin_password(pw), role, sites_s, now()))
-        audit(con, actor, "admin.add", None, f"admin={username} role={role} sites={sites_s or '*'}")
+        con.execute("INSERT INTO admins(username,pw_hash,role,sites,tenant,created_at) VALUES(?,?,?,?,?,?)",
+                    (username, hash_admin_password(pw), role, sites_s, tenant, now()))
+        audit(con, actor, "admin.add", None, f"admin={username} role={role} tenant={tenant or '-'} sites={sites_s or '*'}")
     return pw
 
 
@@ -1017,12 +1127,11 @@ def admin_update(con, username: str, role: str, sites, actor: str) -> None:
         r = con.execute("SELECT * FROM admins WHERE username=?", (username,)).fetchone()
         if not r:
             raise HubsError(f"no admin '{username}'")
-        if role not in ("platform", "site"):
-            raise HubsError("role must be platform or site")
+        role, tenant = _split_role(con, role)
         if r["role"] == "platform" and role != "platform" and not r["disabled"] and _platform_left(con, username) == 0:
             raise HubsError("refused: this is the last active platform admin")
-        sites_s = _norm_sites(con, role, sites)
-        con.execute("UPDATE admins SET role=?, sites=? WHERE username=?", (role, sites_s, username))
+        sites_s = "" if tenant else _norm_sites(con, role, sites)
+        con.execute("UPDATE admins SET role=?, sites=?, tenant=? WHERE username=?", (role, sites_s, tenant, username))
         con.execute("DELETE FROM admin_sessions WHERE username=?", (username,))  # re-login picks up new scope
         audit(con, actor, "admin.update", None, f"admin={username} role={role} sites={sites_s or '*'}")
 

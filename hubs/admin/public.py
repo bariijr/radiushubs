@@ -83,6 +83,11 @@ class PublicMixin:
         host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "")).lower()
         return got == host or got in PUBLIC_HOSTS
 
+    pbase = ""  # URL prefix of the current public page: /p/<site> or /<tenant>/<site> (set by the dispatcher)
+
+    def base(self, site):
+        return self.pbase or f"/p/{site['id']}"
+
     def pub_site(self, sid):
         if not SITE_ID_RE.match(sid or ""):
             return None
@@ -98,15 +103,16 @@ class PublicMixin:
         sid = e(site["id"])
         lf = hotspot.logo_file(b)
         logo = f'<img class="logo" src="/p/{sid}/hotspot/{e(lf[0])}" alt="">' if lf else ""
+        contact = hotspot._contact_html(b)
         name = e(b["title"] or site["name"])
         meta = f'<meta http-equiv="refresh" content="{int(refresh)}">' if refresh else ""
         doc = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 {meta}<title>{e(title)} · {name}</title><link rel="stylesheet" href="/p/{sid}/brand.css"></head>
-<body><div class="box">{logo}<h1>{name}</h1><h2>{e(title)}</h2>{body}<div class="foot">{e(b['footer'])}</div></div></body></html>"""
+<body><div class="box">{logo}<h1>{name}</h1><h2>{e(title)}</h2>{body}{contact}<div class="foot">{e(b['footer'])}</div></div></body></html>"""
         self.send(code, doc, headers={"Content-Security-Policy": PAGE_CSP})
 
-    def pub_get(self, path, qs):
-        parts = path.strip("/").split("/")  # p, site, ...
+    def pub_get(self, path, qs, parts=None):
+        parts = parts or path.strip("/").split("/")  # p, site, ...
         site = self.pub_site(parts[1] if len(parts) > 1 else "")
         if not site or len(parts) < 3:
             return self.send(404, "Not found", "text/plain")
@@ -137,14 +143,14 @@ class PublicMixin:
             return self.password_form(site, b)
         return self.send(404, "Not found", "text/plain")
 
-    def pub_post(self, path, f):
-        parts = path.strip("/").split("/")
+    def pub_post(self, path, f, parts=None):
+        parts = parts or path.strip("/").split("/")
         site = self.pub_site(parts[1] if len(parts) > 1 else "")
         if not site or len(parts) != 3:
             return self.send(404, "Not found", "text/plain")
         b = hotspot.branding(site["id"])
         if not self.pub_origin_ok() or not token_ok(site["id"], f.get("t", "")):
-            return self.pub_page(site, b, "Please try again", f'<p>The form expired. <a href="/p/{e(site["id"])}/{e(parts[2])}">Reload it</a> and try again.</p>', 403)
+            return self.pub_page(site, b, "Please try again", f'<p>The form expired. <a href="{e(self.base(site))}/{e(parts[2])}">Reload it</a> and try again.</p>', 403)
         if f.get("website"):  # honeypot: humans never see this field
             return self.pub_page(site, b, "Thank you", "<p>Request received.</p>")
         if parts[2] == "register" and b["register"] == "1":
@@ -159,12 +165,16 @@ class PublicMixin:
         sid = e(site["id"])
         err = f'<div class="err">{e(msg)}</div>' if msg else ""
         body = f"""<p>Ask for Wi-Fi access. An administrator approves your request; this page then shows your login.</p>{err}
-<form method="post" action="/p/{sid}/register"><input type="hidden" name="t" value="{e(form_token(site['id']))}">
+<form method="post" action="{e(self.base(site))}/register"><input type="hidden" name="t" value="{e(form_token(site['id']))}">
 <input type="hidden" name="mac" value="{e(v.get('mac', mac))}"><input class="hp" name="website" tabindex="-1" autocomplete="off">
-<label>Full name<input name="name" required maxlength="60" value="{e(v.get('name', ''))}" autocomplete="name"></label>
-<label>Phone number<input name="phone" required inputmode="tel" maxlength="20" placeholder="0712 345 678" value="{e(v.get('phone', ''))}" autocomplete="tel"></label>
+<label>First name<input name="first" required maxlength="40" value="{e(v.get('first', ''))}" autocomplete="given-name"></label>
+<label>Middle name (optional)<input name="middle" maxlength="40" value="{e(v.get('middle', ''))}" autocomplete="additional-name"></label>
+<label>Last name<input name="last" required maxlength="40" value="{e(v.get('last', ''))}" autocomplete="family-name"></label>
+<label>Phone number<input name="phone" inputmode="tel" maxlength="20" placeholder="0712 345 678" value="{e(v.get('phone', ''))}" autocomplete="tel"></label>
+<label>Email<input name="email" type="email" maxlength="120" placeholder="you@example.com" value="{e(v.get('email', ''))}" autocomplete="email"></label>
+<p class="muted" style="font-size:12px">Phone or email is required. Either one can be used to sign in later.</p>
 <label>Room, company or reason (optional)<input name="note" maxlength="100" value="{e(v.get('note', ''))}"></label>
-<label class="chk"><input type="checkbox" name="consent" value="1" required> I agree that my name and phone number are kept for Wi-Fi access and security, and deleted after 90 days.</label>
+<label class="chk"><input type="checkbox" name="consent" value="1" required> I agree that my name, phone and email are kept for Wi-Fi access and security, and deleted after 90 days.</label>
 <button type="submit">Send request</button></form>"""
         self.pub_page(site, b, "Register for Wi-Fi", body, 400 if msg else 200)
 
@@ -175,14 +185,15 @@ class PublicMixin:
         if f.get("consent") != "1":
             return self.register_form(site, b, "Please tick the box to agree.", f)
         try:
-            token = ops.register(sid, f.get("name", ""), f.get("phone", ""), f.get("note", ""), f.get("mac", ""))
+            token = ops.register(sid, f.get("first", ""), f.get("middle", ""), f.get("last", ""), f.get("phone", ""),
+                                 f.get("email", ""), f.get("note", ""), f.get("mac", ""))
         except HubsError as ex:
             return self.register_form(site, b, str(ex), f)
         con = core.control()
         with core.tx(con):
             core.audit(con, "self:guest", "registration.new", sid, "")
         con.close()
-        return self.redirect(f"/p/{urllib.parse.quote(sid)}/r/{urllib.parse.quote(token)}")
+        return self.redirect(f"{self.base(site)}/r/{urllib.parse.quote(token)}")
 
     def registration_status(self, site, b, token):
         if limited(f"rs:{site['id']}", 600, 600):
@@ -209,9 +220,9 @@ class PublicMixin:
         sid = e(site["id"])
         note = f'<div class="err">{e(msg)}</div>' if msg else (f'<div class="ok">{e(ok)}</div>' if ok else "")
         body = f"""<p>Change the password of your Wi-Fi account.</p>{note}
-<form method="post" action="/p/{sid}/password"><input type="hidden" name="t" value="{e(form_token(site['id']))}">
+<form method="post" action="{e(self.base(site))}/password"><input type="hidden" name="t" value="{e(form_token(site['id']))}">
 <input class="hp" name="website" tabindex="-1" autocomplete="off">
-<label>Username<input name="username" required maxlength="64" value="{e(user)}" autocomplete="username" autocapitalize="off"></label>
+<label>Username, phone or email<input name="username" required maxlength="64" value="{e(user)}" autocomplete="username" autocapitalize="off"></label>
 <label>Current password<input name="current" type="password" required autocomplete="current-password"></label>
 <label>New password (6-64 characters, no spaces)<input name="new" type="password" required minlength="6" maxlength="64" autocomplete="new-password"></label>
 <label>New password again<input name="new2" type="password" required minlength="6" maxlength="64" autocomplete="new-password"></label>
@@ -227,7 +238,7 @@ class PublicMixin:
         try:
             ops.change_password(sid, u, f.get("current", ""), f.get("new", ""))
         except HubsError as ex:
-            if "wrong" in str(ex):
+            if "Wrong" in str(ex) or "not found" in str(ex):
                 limited(f"pwfail:{sid}:{u.lower()}", 5, 900)
             return self.password_form(site, b, str(ex), user=u)
         con = core.control()
