@@ -419,7 +419,14 @@ class App(TenantMixin, PlatformMixin, PublicMixin, BaseHTTPRequestHandler):
 
     def login_page(self, msg="", resume_link=False):
         flash = f'<div class="flash">{e(msg)}</div>' if msg else ""
-        resume = '<p><a class="btn alt" href="/login?resume=1">Continue with Insider Apps</a></p>' if resume_link else ""
+        host = sorted(PUBLIC_HOSTS)[0] if PUBLIC_HOSTS else "hubs.insider.co.tz"
+        if resume_link:
+            resume = '<p><a class="btn alt" href="/login?resume=1">Continue with Insider Apps</a></p>'
+        elif PORTAL_SECRET:
+            resume = (f'<p><a class="btn alt" href="{e(PORTAL_URL)}/login?next={urllib.parse.quote("https://" + host + "/", safe="")}">'
+                      f'Sign in with Insider Apps</a></p><p class="muted">or with a Hubs account:</p>')
+        else:
+            resume = ""
         self.page("Sign in", f"""<div class="login">{flash}<div class="card"><h2>Sign in</h2>{resume}
 <form method="post" action="/login"><label>Username<input name="username" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
